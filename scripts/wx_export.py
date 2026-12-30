@@ -39,6 +39,9 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(errors="replace")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from common import detect_wechat_db_dir
+
 EXTRACT = os.path.join(HERE, "extract_keys_413.py")
 DECRYPT = os.path.join(HERE, "wcdb_key_tool_windows.py")
 EXPORT = os.path.join(HERE, "export_group_md.py")
@@ -69,80 +72,16 @@ def run(cmd):
         sys.exit(f"[x] 命令失败 exit={r.returncode}: {' '.join(cmd[:2])}")
 
 
-def find_wechat_install_dirs():
-    """运行中 Weixin.exe 的安装目录候选"""
-    dirs = []
-    try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "(Get-Process -Name Weixin -ErrorAction SilentlyContinue | "
-             "Select-Object -First 1 -ExpandProperty Path)"],
-            capture_output=True, text=True, timeout=30).stdout.strip()
-        if out and os.path.isfile(out):
-            dirs.append(os.path.dirname(out))
-    except Exception:
-        pass
-    return dirs
-
-
-def read_text(path):
-    with open(path, "rb") as f:
-        b = f.read()
-    for enc in ("utf-8", "utf-16-le", "gbk"):
-        try:
-            return b.decode(enc)
-        except Exception:
-            continue
-    return b.decode("utf-8", errors="replace")
-
-
 def db_file_set(d):
-    """库文件相对路径集合（按 / 归一）。用于精确比对源库与解密库的覆盖面：
+    """库文件相对路径集合（按 / 归一，忽略 <4KB 空库）。用于精确比对源库与解密库的覆盖面：
     数量比例法有盲区 —— 微信新增分库后 23/24 仍满足 0.8 阈值，新库会静默漏解（审计 E3）"""
     return {os.path.relpath(p, d).replace("\\", "/")
-            for p in glob.glob(os.path.join(d, "**", "*.db"), recursive=True)}
+            for p in glob.glob(os.path.join(d, "**", "*.db"), recursive=True)
+            if os.path.getsize(p) >= 4096}
 
 
 def detect_db_dir():
-    """自动探测 db_storage：ini -> 数据根目录 -> xwechat_files/<wxid>/db_storage"""
-    ini_dirs = []
-    for d in find_wechat_install_dirs():
-        ini_dirs.append(os.path.join(d, "xwechat", "config"))
-    for env in ("APPDATA", "LOCALAPPDATA"):
-        v = os.environ.get(env)
-        if v:
-            ini_dirs.append(os.path.join(v, "Tencent", "xwechat", "config"))
-
-    roots = []
-    for idir in ini_dirs:
-        for ini in glob.glob(os.path.join(idir, "*.ini")):
-            try:
-                t = read_text(ini)
-            except Exception:
-                continue
-            # 逐行解析，不用正则匹配反斜杠（raw string 里 \\ 易写错成匹配两个反斜杠）
-            for ln in t.splitlines():
-                s = ln.strip()
-                if "=" in s:                      # 兼容 key=value
-                    s = s.split("=", 1)[1].strip()
-                s = s.strip('"').strip("'").rstrip("\\")
-                if len(s) > 2 and s[1] == ":" and os.path.isdir(s) \
-                        and os.path.isdir(os.path.join(s, "xwechat_files")):
-                    roots.append((s, ini))
-    if not roots:
-        return None, f"未在 ini 中找到数据根目录（已查: {ini_dirs}）"
-
-    root, ini = roots[0]
-    log(f"  [i] 数据根目录: {root}   (来源 {os.path.basename(ini)})")
-    cands = sorted(glob.glob(os.path.join(root, "xwechat_files", "*", "db_storage")))
-    cands = [c for c in cands if os.path.isdir(c)]
-    if not cands:
-        return None, f"{root} 下没有 xwechat_files/*/db_storage"
-    if len(cands) > 1:
-        # 多个账号：取 .db 文件最多的那个
-        cands.sort(key=lambda c: -len(glob.glob(os.path.join(c, "**", "*.db"), recursive=True)))
-        log(f"  [i] 发现 {len(cands)} 个账号目录，取消息库最多的: {os.path.basename(os.path.dirname(cands[0]))}")
-    return cands[0], None
+    return detect_wechat_db_dir(log_fn=log)
 
 
 def db_count(d):
@@ -285,27 +224,52 @@ def main():
     step(2, "解密数据库")
     src_files = db_file_set(db_dir)
     n_src = len(src_files)
-    def do_decrypt():
-        run([DECRYPT, "decrypt", "--db-dir", db_dir, "--keys", keys, "--output", dec])
+    def do_decrypt(incremental=False):
+        cmd = [DECRYPT, "decrypt", "--db-dir", db_dir, "--keys", keys, "--output", dec]
+        if incremental:
+            cmd.append("--incremental")
+        run(cmd)
 
     missing = (src_files - db_file_set(dec)) if os.path.isdir(dec) else src_files
-    if not missing:
-        log(f"  [→] 复用缓存解密库（覆盖面完整 {n_src}/{n_src}）: {dec}")
+
+    def _is_fresh(rel):
+        sp = os.path.join(db_dir, rel)
+        dp = os.path.join(dec, rel)
+        if not os.path.isfile(dp) or not os.path.isfile(sp):
+            return False
+        ssz = os.path.getsize(sp)
+        exp_sz = ((ssz + 4095) // 4096) * 4096
+        return os.path.getsize(dp) == exp_sz and os.path.getmtime(dp) >= os.path.getmtime(sp)
+
+    stale = {rel for rel in (src_files - missing) if not _is_fresh(rel)} if os.path.isdir(dec) else set()
+    need_update = missing | stale
+    if not need_update:
+        log(f"  [→] 复用缓存解密库（覆盖面完整且均最新 {n_src}/{n_src}）: {dec}")
     else:
-        if len(missing) < n_src:
-            log(f"  [!] 缓存解密库缺 {len(missing)} 个库（如 {sorted(missing)[0]}）-> 重新解密补齐"
-                "（旧数量比例法对「微信新增分库」有盲区，审计 E3）")
-        log(f"  [i] 解密中（约 3~6min，{n_src} 个库）...")
-        do_decrypt()
-        if len(db_file_set(dec)) < max(1, n_src // 2):
-            # 密钥随微信重启/更新失效(踩坑#9)；缓存的旧密钥会解密失败 -> 重提后重试一次
-            log("  [!] 解密结果偏少，疑似缓存密钥已失效 -> 重新提取密钥并重试")
+        incremental = 0 < len(need_update) < n_src
+        if incremental:
+            log(f"  [!] 缓存解密库有 {len(need_update)} 个库缺失或已更新（如 {sorted(need_update)[0]}）-> 增量解密补齐")
+        else:
+            log(f"  [i] 解密中（约 3~6min，{n_src} 个库）...")
+        before = {
+            rel: os.path.getmtime(os.path.join(dec, rel)) if os.path.isfile(os.path.join(dec, rel)) else 0.0
+            for rel in need_update
+        }
+        do_decrypt(incremental=incremental)
+        unfixed = [
+            rel for rel in need_update
+            if not os.path.isfile(os.path.join(dec, rel))
+            or os.path.getmtime(os.path.join(dec, rel)) <= before[rel]
+        ]
+        if len(db_file_set(dec)) < max(1, n_src // 2) or (incremental and unfixed):
+            # 密钥随微信重启/更新失效(踩坑#9)；缓存的旧密钥会解密失败 -> 重提后全量重试一次
+            log("  [!] 解密结果不完整，疑似缓存密钥已失效 -> 重新提取密钥并全量重试")
             if os.path.isfile(keys):
                 os.remove(keys)
             shutil.rmtree(dec, ignore_errors=True)
             os.makedirs(dump, exist_ok=True)
             run([EXTRACT, "--db-dir", db_dir, "--dump-dir", dump, "--out", keys])
-            do_decrypt()
+            do_decrypt(incremental=False)
         # 二次校验（审计 E3）：自愈重试后仍缺过半就明确报错退出，绝不带着缺口报"就绪"
         if len(db_file_set(dec)) < max(1, n_src // 2):
             sys.exit(f"[x] 解密后仅得 {len(db_file_set(dec))}/{n_src} 个库，密钥可能已随微信版本更新失效。\n"

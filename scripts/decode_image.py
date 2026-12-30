@@ -42,6 +42,9 @@ import re
 import struct
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import detect_wechat_db_dir, fetch_unique_group
+
 V2_MAGIC = b"\x07\x08V2\x08\x07"
 V1_MAGIC = b"\x07\x08V1\x08\x07"
 IMG_HEADS = (b"\xff\xd8\xff", b"\x89PNG", b"GIF8", b"RIFF", b"wxgf")
@@ -84,7 +87,8 @@ def derive_key(code: int, wxid: str):
 def load_cached_key():
     if os.path.exists(CACHE):
         try:
-            j = json.load(open(CACHE, encoding="utf-8"))
+            with open(CACHE, encoding="utf-8") as f:
+                j = json.load(f)
             return j.get("aes_key", "").encode(), j.get("xor_key", 0)
         except Exception:
             pass
@@ -93,9 +97,9 @@ def load_cached_key():
 
 def save_cached_key(aes_key: bytes, xor_key: int, code: int, wxid: str):
     os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    json.dump({"aes_key": aes_key.decode(), "xor_key": xor_key,
-               "code": code, "wxid": wxid, "note": "敏感：图片密钥，勿上传"},
-              open(CACHE, "w", encoding="utf-8"))
+    with open(CACHE, "w", encoding="utf-8") as f:
+        json.dump({"aes_key": aes_key.decode(), "xor_key": xor_key,
+                   "code": code, "wxid": wxid, "note": "敏感：图片密钥，勿上传"}, f)
 
 
 def decrypt_v2(data: bytes, aes_key: bytes, xor_key: int) -> bytes:
@@ -134,10 +138,21 @@ def renderable_image(b: bytes):
 
 def resolve_key(oracle_dat: str = None, code=None, wxid=None, no_cache=False):
     """取可用密钥：缓存 > 显式指定 > 全量派生+oracle 验证。返回 (aes, xor, 来源说明)。"""
+    oracle = None
+    if oracle_dat and os.path.exists(oracle_dat):
+        with open(oracle_dat, "rb") as f:
+            oracle = f.read()
+
     if not no_cache:
         aes, xk = load_cached_key()
         if aes:
-            return aes, xk, "缓存"
+            if oracle and oracle[:6] == V2_MAGIC:
+                from Crypto.Cipher import AES
+                if looks_like_image(AES.new(aes, AES.MODE_ECB).decrypt(oracle[15:31])):
+                    return aes, xk, "缓存（oracle 验证通过）"
+            else:
+                return aes, xk, "缓存"
+
     codes = [code] if code else find_code()
     if not codes:
         sys.exit("[x] 未找到 kvcomm key_* 文件（code 无法提取）。可 --code 手动指定。")
@@ -148,15 +163,9 @@ def resolve_key(oracle_dat: str = None, code=None, wxid=None, no_cache=False):
             base = os.path.join(drive + os.sep, "xwechat_files")
             if os.path.isdir(base):
                 wxids += [n for n in os.listdir(base) if n.startswith("wxid_")]
-    # oracle：任一 V2 dat 的头段
-    oracle = None
-    if oracle_dat and os.path.exists(oracle_dat):
-        oracle = open(oracle_dat, "rb").read()
-    elif not oracle_dat:
-        for cand in glob.glob(os.path.join(
-                os.path.dirname(os.path.dirname(oracle_dat or "D:/x/")), "**", "*.dat"),
-                recursive=True)[:0]:
-            pass  # batch 模式由调用方传 oracle；单文件模式用 --dat 自身
+    if not wxids:
+        sys.exit("[x] 未探测到 wxid（xwechat_files/wxid_*）。可 --wxid 手动指定。")
+
     for c in codes:
         for w in wxids:
             aes, xk = derive_key(c, w)
@@ -166,9 +175,12 @@ def resolve_key(oracle_dat: str = None, code=None, wxid=None, no_cache=False):
                 if looks_like_image(AES.new(aes, AES.MODE_ECB).decrypt(ct)):
                     save_cached_key(aes, xk, c, w)
                     return aes, xk, f"code={c} wxid={clean_wxid(w)}（oracle 验证通过）"
-            else:
-                # 无 oracle 时先缓存，decrypt 阶段若失败会再走全组合
+            elif len(codes) == 1 and len(wxids) == 1:
                 return aes, xk, f"code={c} wxid={clean_wxid(w)}（未验证）"
+    if not oracle:
+        c, w = codes[0], wxids[0]
+        aes, xk = derive_key(c, w)
+        return aes, xk, f"code={c} wxid={clean_wxid(w)}（共 {len(codes)}×{len(wxids)} 组合，未提供 oracle 验证）"
     sys.exit("[x] 所有 code×wxid 组合均未通过 oracle 验证")
 
 
@@ -209,7 +221,8 @@ def convert_wxgf(data: bytes, wechat_dir: str = None) -> bytes:
 
 
 def decrypt_file(dat_path: str, aes_key: bytes, xor_key: int, wxgf=False) -> bytes:
-    data = open(dat_path, "rb").read()
+    with open(dat_path, "rb") as f:
+        data = f.read()
     if data[:6] == V2_MAGIC:
         img = decrypt_v2(data, aes_key, xor_key)
     elif data[:6] == V1_MAGIC:
@@ -230,35 +243,52 @@ def cmd_key(args):
 
 
 def cmd_decrypt(args):
-    aes, xk, src = resolve_key(oracle_dat=args.dat, code=args.code, wxid=args.wxid)
+    aes, xk, src = resolve_key(oracle_dat=args.dat, code=args.code, wxid=args.wxid, no_cache=args.no_cache)
     print(f"密钥来源: {src}")
     img = decrypt_file(args.dat, aes, xk, wxgf=args.wxgf)
     if img is None:
         sys.exit("[x] 解密失败（格式不支持或密钥错误）")
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    open(args.out, "wb").write(img)
+    with open(args.out, "wb") as f:
+        f.write(img)
     kind = "JPEG" if img[:3] == b"\xff\xd8\xff" else "PNG" if img[:4] == b"\x89PNG" else img[:4].decode("latin1")
     print(f"[√] {args.out}  {len(img)} 字节  类型 {kind}")
+
+
+def detect_attach_root() -> str | None:
+    db_dir, _ = detect_wechat_db_dir()
+    if db_dir:
+        cand = os.path.join(os.path.dirname(db_dir), "msg", "attach")
+        if os.path.isdir(cand):
+            return cand
+    for drive in ("C:", "D:", "E:"):
+        for cand in sorted(glob.glob(os.path.join(drive + os.sep, "xwechat_files", "*", "msg", "attach"))):
+            if os.path.isdir(cand):
+                return cand
+    return None
 
 
 def cmd_batch(args):
     """按月目录批量解密某群图片（消息精确绑定不可行——磁盘文件名与消息 XML 哈希是两套体系，
     实测 packed_info/Bubble 亦不对应；正确策略=按消息月份定位 attach 目录，就近取图）。
     成功率口径（Roadmap 2.4）：抽样显示版图解出合法图片头的比例。"""
-    import sqlite3, datetime, random
+    import sqlite3, random
+    attach_root = args.attach_root or detect_attach_root()
+    if not attach_root or not os.path.isdir(attach_root):
+        sys.exit("[x] 未找到 msg/attach 目录，请用 --attach-root 手动指定。")
+    if not os.path.isfile(args.db):
+        sys.exit(f"[x] 找不到数据库文件: {args.db}")
     con = sqlite3.connect(args.db)
-    room = con.execute("SELECT room_id FROM groups WHERE name LIKE ?",
-                       (f"%{args.group}%",)).fetchone()
-    if not room:
-        sys.exit(f"[x] 库中无群「{args.group}」")
-    room_id = room[0]
+    con.row_factory = sqlite3.Row
+    room_id, _ = fetch_unique_group(con, args.group)
     room_dir = hashlib.md5(room_id.encode()).hexdigest()
     # 该群有图片消息的月份（media 表）
     months = [r[0] for r in con.execute(
         "SELECT DISTINCT strftime('%Y-%m', ts, 'unixepoch', 'localtime') FROM media "
         "WHERE room_id=? AND media_type='image' ORDER BY 1 DESC", (room_id,))]
+    con.close()
     aes, xk, src = resolve_key(code=args.code, wxid=args.wxid, no_cache=args.no_cache)
-    print(f"密钥来源: {src}\n月份目录: {months}")
+    print(f"密钥来源: {src}\nattach 根目录: {attach_root}\n月份目录: {months}")
     os.makedirs(args.out_dir, exist_ok=True)
     decrypt_ok = total = 0
     picked = 0
@@ -266,7 +296,7 @@ def cmd_batch(args):
     for ym in months:
         if picked >= args.limit:
             break
-        d = os.path.join(args.attach_root, room_dir, ym, "Img")
+        d = os.path.join(attach_root, room_dir, ym, "Img")
         if not os.path.isdir(d):
             continue
         main_imgs = [f for f in os.listdir(d)
@@ -283,7 +313,8 @@ def cmd_batch(args):
                 decrypt_ok += 1
                 picked += 1
                 out = os.path.join(args.out_dir, f"{ym}_{fn[:-4]}{ext}")
-                open(out, "wb").write(img)
+                with open(out, "wb") as f:
+                    f.write(img)
     rate = decrypt_ok / total * 100 if total else 0
     print(f"抽样解密 {total} 张，成功 {decrypt_ok}（成功率 {rate:.0f}%）"
           f"{'  ✅ ≥95% 达标（Roadmap 2.4）' if rate >= 95 else '  ⚠️ <95% 待查'}")
@@ -311,8 +342,8 @@ def main():
     pb.add_argument("--group", required=True)
     pb.add_argument("--out-dir", required=True)
     pb.add_argument("--limit", type=int, default=20)
-    pb.add_argument("--attach-root", default=r"D:\xwechat_files\wxid_qw2b2c90yx2o22_ee99\msg\attach",
-                    help="msg/attach 根目录")
+    pb.add_argument("--attach-root", default=None,
+                    help="msg/attach 根目录（省略时自动探测）")
     pb.add_argument("--wxgf", action="store_true")
     for p in (pb,):
         p.add_argument("--code", type=int)

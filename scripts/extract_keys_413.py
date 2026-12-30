@@ -17,6 +17,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -88,13 +89,18 @@ def dump_blobs(dump_dir):
     """扫微信进程内存, dump Config.Cipher blob(4.1.13: 99B 定长 XOR 混淆); 合并历史 blob 跨运行累积"""
     os.makedirs(dump_dir, exist_ok=True)
     seen, blobs = set(), []
+    max_idx = -1
     for fn in sorted(glob.glob(os.path.join(dump_dir, "blob_*.bin"))):
-        data = open(fn, "rb").read()
+        m_idx = re.match(r"blob_(\d+)_", os.path.basename(fn))
+        if m_idx:
+            max_idx = max(max_idx, int(m_idx.group(1)))
+        with open(fn, "rb") as f:
+            data = f.read()
         if data and data not in seen:
             seen.add(data)
             blobs.append(data)
     hist = len(blobs)
-    idx = len(blobs)
+    idx = max(len(blobs), max_idx + 1)
     new = 0
     for pid, _kb in get_pids():
         h = kernel32.OpenProcess(0x0010 | 0x0400, False, pid)
@@ -110,28 +116,27 @@ def dump_blobs(dump_dir):
                 continue
             pair_patterns = [struct.pack("<Q", a) + struct.pack("<Q", len(WINDOWS_CONFIG_CIPHER_NAME))
                              for a in needle_addrs]
+            pair_regex = re.compile(b"|".join(re.escape(p) for p in pair_patterns))
             for base, data in _iter_windows_region_chunks(regions, lambda b, s, _h=h: read_mem(_h, b, s), overlap=0x80):
-                for pattern in pair_patterns:
-                    pos = data.find(pattern)
-                    while pos >= 0:
-                        node = read_mem(h, base + pos - 0x10, 0x50)
-                        if node and len(node) >= 0x40:
-                            if _u64(node, 0x10) in needle_addrs and _u64(node, 0x18) == len(WINDOWS_CONFIG_CIPHER_NAME):
-                                config_ptr = _u64(node, 0x28)
-                                if 0x10000 <= config_ptr < WINDOWS_MAX_USER_ADDRESS:
-                                    obj = read_mem(h, config_ptr + 0x88, 0x28)
-                                    if obj and len(obj) >= 0x18:
-                                        data_ptr, data_len = _u64(obj, 0x8), _u64(obj, 0x10)
-                                        if 0 < data_len <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= data_ptr < WINDOWS_MAX_USER_ADDRESS:
-                                            blob = read_mem(h, data_ptr, int(data_len))
-                                            if blob and len(blob) == data_len and blob not in seen:
-                                                seen.add(blob)
-                                                blobs.append(blob)
-                                                with open(os.path.join(dump_dir, f"blob_{idx:03d}_pid{pid}_len{data_len}.bin"), "wb") as f:
-                                                    f.write(blob)
-                                                idx += 1
-                                                new += 1
-                        pos = data.find(pattern, pos + 1)
+                for m in pair_regex.finditer(data):
+                    pos = m.start()
+                    node = read_mem(h, base + pos - 0x10, 0x50)
+                    if node and len(node) >= 0x40:
+                        if _u64(node, 0x10) in needle_addrs and _u64(node, 0x18) == len(WINDOWS_CONFIG_CIPHER_NAME):
+                            config_ptr = _u64(node, 0x28)
+                            if 0x10000 <= config_ptr < WINDOWS_MAX_USER_ADDRESS:
+                                obj = read_mem(h, config_ptr + 0x88, 0x28)
+                                if obj and len(obj) >= 0x18:
+                                    data_ptr, data_len = _u64(obj, 0x8), _u64(obj, 0x10)
+                                    if 0 < data_len <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= data_ptr < WINDOWS_MAX_USER_ADDRESS:
+                                        blob = read_mem(h, data_ptr, int(data_len))
+                                        if blob and len(blob) == data_len and blob not in seen:
+                                            seen.add(blob)
+                                            blobs.append(blob)
+                                            with open(os.path.join(dump_dir, f"blob_{idx:03d}_pid{pid}_len{data_len}.bin"), "wb") as f:
+                                                f.write(blob)
+                                            idx += 1
+                                            new += 1
         finally:
             kernel32.CloseHandle(h)
     print(f"blobs: 历史 {hist} + 新增 {new} = 累计 unique {len(blobs)}", flush=True)

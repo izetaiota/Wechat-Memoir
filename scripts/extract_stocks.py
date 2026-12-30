@@ -24,8 +24,12 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import urllib.request
 from collections import Counter
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import fetch_unique_group, safe_group_name
 
 NAMES_URL = "http://www.shdjt.com/js/lib/astock.js"
 AMBIG = {"机器人", "老百姓", "同花顺", "大全", "光大", "中国人保", "工业富联", "上海银行"}
@@ -33,7 +37,8 @@ AMBIG = {"机器人", "老百姓", "同花顺", "大全", "光大", "中国人�
 
 def load_names(cache_path, update=False):
     if not update and os.path.exists(cache_path):
-        names = json.load(open(cache_path, encoding="utf-8"))
+        with open(cache_path, encoding="utf-8") as f:
+            names = json.load(f)
         # 防坏缓存流出（实战教训：gbk 乱码版缓存曾混入产出，代码丢前导零）：
         # key 必须全为 6 位数字字符串，否则拒绝缓存强制重拉
         bad = [k for k in names if not (len(k) == 6 and k.isdigit())]
@@ -47,7 +52,8 @@ def load_names(cache_path, update=False):
     for code, name in re.findall(r"(\d{6})`([^`~]+)", raw):
         name = re.sub(r"\s*[/\\(（]?[a-zA-Z]{2,8}\s*[)）]?$", "", name).strip()
         names[code] = name
-    json.dump(names, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False)
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(names, f, ensure_ascii=False)
     return names
 
 
@@ -72,12 +78,11 @@ def main():
     name_set = set(n for n in names.values() if len(n) >= 3)
     print(f"A股名单: {len(names)} 只（缓存 {cache}）")
 
+    if not os.path.isfile(args.db):
+        sys.exit(f"[x] 找不到数据库文件: {args.db}")
     con = sqlite3.connect(args.db)
-    room = con.execute("SELECT room_id FROM groups WHERE name LIKE ?",
-                       (f"%{args.group}%",)).fetchone()
-    if not room:
-        sys.exit(f"[x] 库中无群「{args.group}」")
-    R = room[0]
+    con.row_factory = sqlite3.Row
+    R, gname = fetch_unique_group(con, args.group)
     nick = {u: n for u, n in con.execute(
         "SELECT username, nickname FROM members WHERE room_id=?", (R,))}
 
@@ -104,10 +109,11 @@ def main():
                                    sender=who, ambiguous=names.get(code, "") in AMBIG,
                                    context=s[:120].replace("\n", " ")))
 
-    safe = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", args.group).strip("_")
+    safe = safe_group_name(gname)
     jp = os.path.join(out_dir, f"{safe}_股票提及时间线.json")
     cp = os.path.join(out_dir, f"{safe}_股票提及时间线.csv")
-    json.dump(events, open(jp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with open(jp, "w", encoding="utf-8") as f:
+        json.dump(events, f, ensure_ascii=False, indent=1)
     with open(cp, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["ts", "datetime", "code", "name",
                                           "sender", "ambiguous", "context"])

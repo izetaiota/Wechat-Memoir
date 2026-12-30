@@ -7,25 +7,19 @@ render_group_page.py — 单群"群刊"生成器（纸刊风）· 管线第③�
 用法:
   python render_group_page.py --group 群名片段 [--db 路径] [--out x.html] [--workdir insights目录]
 """
-import sqlite3, json, html, sys, os, re, argparse
+import sqlite3, json, html, sys, os, argparse
 import time as _t
 import datetime as _dt
 from collections import defaultdict
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import PREFIX_RE, fetch_unique_group, safe_group_name
+
 # 统计底座库（wechat_stats.db）：由 Wechat-Memoir 第一阶段（wx_export.py --sqlite）产出。
 # 发布版不写默认值 —— 必须用 --db 显式指定（数据与程序分离，跨机器通用）。
 DEFAULT_DB = None
-PREFIX_RE = re.compile(r"^\[类型\d+\]\s*")
 
 def esc(s): return html.escape(s or "", quote=True)
-
-def fetch_room(conn, frag):
-    rows = conn.execute("SELECT room_id,name FROM groups").fetchall()
-    hits = [r for r in rows if frag in r["name"]] if frag else rows
-    if len(hits) != 1:
-        names = " / ".join(r["name"] for r in rows)
-        sys.exit(f"群名片段『{frag}』命中 {len(hits)} 个,需唯一。可选: {names}")
-    return hits[0]["room_id"], hits[0]["name"]
 
 # ---------- 数据 ----------
 def load(conn, room):
@@ -41,7 +35,7 @@ def load(conn, room):
         media = conn.execute(
             "SELECT ts,sender,media_type,file_name,file_size,duration_ms,md5,local_path "
             "FROM media WHERE room_id=? ORDER BY ts", (room,)).fetchall()
-    except Exception:
+    except sqlite3.OperationalError:
         pass
     # 全库昵称（不限本群）：digest 正文可能引用跨群人名（如"隔壁群某某"），审计按全库扫
     all_nicknames = [r[0] for r in conn.execute(
@@ -85,14 +79,16 @@ def svg_bars(daily, W=980, H=210):
     n = len(days); bw = W / n
     peak_day = max(daily, key=lambda k: daily[k])
     parts = []
+    last_ax_x = -999.0
     for i, d in enumerate(days):
         h = daily[d] / mx * (H - 40)
         color, extra = "#3D5C4C", ""
         if d == peak_day:
             color, extra = "#A63D24", f'<text x="{i*bw+bw/2:.1f}" y="{H-24-h:.1f}" text-anchor="middle" fill="#A63D24" font-size="11" font-weight="700">{daily[d]}</text>'
         parts.append(f'<rect x="{i*bw:.1f}" y="{H-22-h:.1f}" width="{max(bw-1.6,1):.1f}" height="{h:.1f}" rx="2.5" fill="{color}"><title>{d} · {daily[d]} 条</title></rect>{extra}')
-        if i == 0 or days[i-1][5:7] != d[5:7]:
+        if (i == 0 or days[i-1][5:7] != d[5:7]) and (i * bw - last_ax_x >= 32):
             parts.append(f'<text x="{i*bw:.1f}" y="{H-5}" class="ax">{int(d[5:7])}月</text>')
+            last_ax_x = i * bw
     return f'<svg viewBox="0 0 {W} {H}" class="chart">' + "".join(parts) + "</svg>"
 
 # ---------- 内容组装 ----------
@@ -190,10 +186,11 @@ def theme_section(th, cn):
            f'{esc(it.get("confidence", ""))}</span>' if it.get("confidence") else "")
         + f'</p>{it["body_html"]}</article>'
         for it in th["items"])
-    return (f'<section class="ch" id="{th["id"]}"><div class="ch-head reveal">'
+    lead_html = f'<p class="lead">{th["lead"]}</p>' if th.get("lead") else ""
+    return (f'<section class="ch" id="{esc(th["id"])}"><div class="ch-head reveal">'
             f'<div class="ch-index"><span class="cn">{cn}</span>'
             f'<span class="meta">{esc(th.get("meta", ""))}</span></div>'
-            f'<h2>{esc(th["title"])}</h2><p class="lead">{th["lead"]}</p><div class="rule"></div></div>'
+            f'<h2>{esc(th["title"])}</h2>{lead_html}<div class="rule"></div></div>'
             f'{cheat_table(th.get("table"))}{items}</section>')
 
 def quote_cards(quotes):
@@ -474,7 +471,7 @@ def media_section(st, cnum_str, anon_fn=None):
         by_ext = Counter((m["file_name"] or "?").rsplit(".", 1)[-1].lower() for m in files if m["file_name"])
         top_files = sorted(files, key=lambda m: -(m["file_size"] or 0))[:12]
         rows = "".join(
-            f'<tr><td>{esc(m["file_name"] or "?")[:46]}</td>'
+            f'<tr><td>{esc(_nm(m["file_name"] or "?")[:46])}</td>'
             f'<td>{(m["file_size"] or 0) / 1048576:.1f} MB</td>'
             f'<td>{esc(_t.strftime("%Y-%m-%d", _t.localtime(m["ts"])))}</td></tr>'
             for m in top_files)
@@ -532,8 +529,10 @@ def gallery_section(digest, cnum_str):
         return ""
     tiles = ""
     total = 0
+    rendered_count = 0
     for f in files:
-        b = open(f, "rb").read()
+        with open(f, "rb") as fp:
+            b = fp.read()
         # 完整性门禁：只内嵌浏览器可渲染的完整图（防破图，实测教训：wxgf/截断文件会渲染失败）
         mime = None
         if b[:3] == b"\xff\xd8\xff" and b[-2:] == b"\xff\xd9": mime = "jpeg"
@@ -542,11 +541,14 @@ def gallery_section(digest, cnum_str):
         if not mime:
             continue
         total += len(b)
+        rendered_count += 1
         tiles += f'<figure class="gal"><img src="data:image/{mime};base64,{base64.b64encode(b).decode()}" loading="lazy"><figcaption>{esc(os.path.basename(f)[8:16])}</figcaption></figure>'
+    if not rendered_count:
+        return ""
     return (f'<section class="ch" id="gallery"><div class="ch-head reveal">'
             f'<div class="ch-index"><span class="cn">{cnum_str}</span><span class="meta">Gallery · Moments</span></div>'
             f'<h2>群像图集</h2><p class="lead">{esc(g.get("caption") or "从聊天里打捞的画面，按月抽样解密自本机图片库。")}'
-            f'（{len(files)} 张 · {total//1024} KB）</p>'
+            f'（{rendered_count} 张 · {total//1024} KB）</p>'
             f'<div class="rule"></div></div><div class="gal-grid">{tiles}</div></section>')
 
 
@@ -606,7 +608,23 @@ def build(st, digest):
     top_rows = "".join(
         f'<tr><td>{i}</td><td>{esc(anon(st["nick"].get(nm) or nm))}</td><td><span class="bar{" top" if i==1 else ""}" style="width:{c/mx*180:.0f}px"></span>{c} <span class="pct">({c*100/st["total"]:.0f}%)</span></td></tr>'
         for i, (nm, c) in enumerate(rank, 1))
+    def _apply_rename(s):
+        if not rename_map or not s:
+            return s
+        for k, v in rename_map.items():
+            if k:
+                s = s.replace(k, v)
+        return s
+
     graph = digest.get("graph") or {}
+    if rename_map and graph.get("nodes") and graph.get("edges"):
+        graph = {
+            "groups": {gid: {**gd, "label": _apply_rename(gd.get("label", gid))}
+                       for gid, gd in (graph.get("groups") or {}).items()},
+            "nodes": [{**nd, "label": _apply_rename(nd.get("label", ""))}
+                      for nd in graph["nodes"]],
+            "edges": graph["edges"],
+        }
     graph_html = graph_svg(graph) if graph.get("nodes") and graph.get("edges") else ""
     vendor_js = ""
     if graph_html:
@@ -628,11 +646,13 @@ def build(st, digest):
         c = "壹贰叁肆伍陆柒捌玖拾"
         return c[k - 1] if 1 <= k <= len(c) else str(k)
     def _apply_rename_th(th, fn):
-        """对 theme 的导语/条目标题/正文/表格做真名→代号替换（受控 HTML，子串替换安全）"""
+        """对 theme 的标题/导语/条目标题/正文/表格做真名→代号替换（受控 HTML，子串替换安全）"""
         th = dict(th)
+        if th.get("title"): th["title"] = fn(th["title"])
         if th.get("lead"): th["lead"] = fn(th["lead"])
         if th.get("table"):
             t = dict(th["table"])
+            if t.get("caption"): t["caption"] = fn(t["caption"])
             t["rows"] = [[fn(c) if isinstance(c, str) else c for c in row] for row in t.get("rows", [])]
             th["table"] = t
         if th.get("items"):
@@ -640,22 +660,14 @@ def build(st, digest):
                             "body_html": fn(it.get("body_html") or "")} for it in th["items"]]
         return th
 
-    quotes_html = quote_cards(digest.get("quotes", []))
-    # 语录署名走匿名（rename 已在 build 顶部定义）
+    quotes = digest.get("quotes", [])
     if rename_map:
-        quotes_html = "".join(
-            f'<div class="quote reveal"><div class="q-txt">{esc(q["text"])}</div>'
-            f'<div class="q-who">{esc(anon(q["who"]))} · {esc(q["date"])}</div></div>'
-            for q in digest.get("quotes", []))
+        quotes = [{**q, "text": _apply_rename(q.get("text") or ""), "who": anon(q["who"])} for q in quotes]
+    quotes_html = quote_cards(quotes)
     epilogue_html = digest.get("epilogue_html", "")
     faces = digest.get("personas") or []
     # 正文/判词里的真名也统一替换（body_html 与 verdict 是受控 HTML，直接子串替换）
     if rename_map:
-        def _apply_rename(s):
-            if not s: return s
-            for k, v in rename_map.items():
-                if k: s = s.replace(k, v)
-            return s
         epilogue_html = _apply_rename(epilogue_html)
         themes = [_apply_rename_th(t, _apply_rename) for t in themes]
         faces = [{**p, "nick": anon(p["nick"]), "verdict": _apply_rename(p.get("verdict") or "")} for p in faces]
@@ -683,14 +695,19 @@ def build(st, digest):
         f'<div class="cap reveal"><span class="lbl">{esc(c["label"])}</span>'
         f'<span class="d">{esc(c.get("date",""))}</span>'
         f'<span class="t">{c["text_html"] if "text_html" in c else esc(c["text"])}</span></div>' for c in caps)
-    cno_caps = n_th + 2
-    media_sec = media_section(st, cnum(n_th + 2), anon_fn=anon if rename_map else None)
+    next_cno = n_th + 2
+    cno_media = next_cno
+    media_sec = media_section(st, cnum(cno_media), anon_fn=_apply_rename if rename_map else None)
     if media_sec:                          # 媒体版块插在主题章与胶囊之间，序号顺延
-        cno_caps = n_th + 3
-    gallery_sec = gallery_section(digest, cnum(cno_caps)) if media_sec else gallery_section(digest, cnum(n_th + 2))
+        next_cno += 1
+    cno_gallery = next_cno
+    gallery_sec = gallery_section(digest, cnum(cno_gallery))
     if gallery_sec:
-        cno_caps += 1
-    cno_quotes = cno_caps + 1 if caps_html else cno_caps
+        next_cno += 1
+    cno_caps = next_cno
+    if caps_html:
+        next_cno += 1
+    cno_quotes = next_cno
     caps_section = (f'<section class="ch" id="capsules"><div class="ch-head reveal">'
                     f'<div class="ch-index"><span class="cn">{cnum(cno_caps)}</span><span class="meta">Interlude · Time Capsules</span></div>'
                     f'<h2>时间胶囊</h2><p class="lead">第一次与最后一次，疯狂与深夜——把值得记住的时刻封进胶囊。</p>'
@@ -698,6 +715,15 @@ def build(st, digest):
     lede = (f'{st["span_days"]} 天，{st["total"]:,} 条对话，{st["speakers"]} 位发言者。'
             f'这不是聊天记录，而是一本<b>编辑部手册</b>：全部消息经通读、提炼、重组，'
             f'只留下<em>值得重读的知识与共识</em>。数据同源统计底座，发信人经双重校验。')
+    toc_links = (
+        ('<a href="#graph">话题地图</a>' if graph_section else '')
+        + '<a href="#voices">壹 · 群像</a>'
+        + ''.join(f'<a href="#{esc(th["id"])}">{cnum(i + 2)} · {esc(th["title"])}</a>' for i, th in enumerate(themes))
+        + (f'<a href="#media">{cnum(cno_media)} · 群媒体志</a>' if media_sec else '')
+        + (f'<a href="#gallery">{cnum(cno_gallery)} · 群像图集</a>' if gallery_sec else '')
+        + (f'<a href="#capsules">{cnum(cno_caps)} · 时间胶囊</a>' if caps_section else '')
+        + f'<a href="#quotes">{cnum(cno_quotes)} · 语录</a>'
+    )
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(g["name"])} · 微信拾光</title>
@@ -720,7 +746,7 @@ def build(st, digest):
 </header>
 
 <nav class="toc" id="toc"><div class="toc-inner">
-  <a href="#graph">话题地图</a><a href="#voices">壹 · 群像</a>{''.join(f'<a href="#{th["id"]}">{cnum(i + 2)} · {th["title"]}</a>' for i, th in enumerate(digest.get("themes", [])))}{(f'<a href="#media">{cnum(n_th + 2)} · 群媒体志</a>' if media_sec else '')}{(f'<a href="#gallery">群像图集</a>' if gallery_sec else '')}{(f'<a href="#capsules">{cnum(cno_caps)} · 时间胶囊</a>' if caps_section else '')}<a href="#quotes">{cnum(cno_quotes)} · 语录</a></div></nav>
+  {toc_links}</div></nav>
 
 {graph_section}
 
@@ -815,12 +841,13 @@ def main():
     db_dir = os.path.dirname(os.path.abspath(a.db))
     workdir = a.workdir or os.path.join(db_dir, ".workbuddy", "insights")
     conn = sqlite3.connect(a.db); conn.row_factory = sqlite3.Row
-    room, name = fetch_room(conn, a.group)
+    room, name = fetch_unique_group(conn, a.group)
     g, msgs, nick, media, all_nicks = load(conn, room)
+    conn.close()
     st = compute(g, msgs, nick)
     st["media"] = media
     st["_all_nicknames"] = all_nicks
-    safe = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", name).strip("_")
+    safe = safe_group_name(name)
     digest_path = os.path.join(workdir, f"{safe}_digest.json")
     if not os.path.exists(digest_path):
         sys.exit(f"缺少编辑部稿 {digest_path}——铁律: 页面必须经 AI 提炼。"

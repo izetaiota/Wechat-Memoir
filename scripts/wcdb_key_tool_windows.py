@@ -84,38 +84,57 @@ if sys.platform == "win32":
     ]
 
 
+class _AesCbcSession:
+    """复用同一对称密钥句柄逐页解密，避免每页重复打开/销毁 CNG 算法句柄。"""
+
+    def __init__(self, key: bytes):
+        self._key = key
+        self._h_alg = wt.HANDLE()
+        self._h_key = wt.HANDLE()
+        self._iv_buf = ctypes.create_string_buffer(IV_SZ)
+        self._out_buf = ctypes.create_string_buffer(PAGE_SZ)
+        self._res_len = ctypes.c_ulong(0)
+
+    def __enter__(self):
+        status = _bcrypt.BCryptOpenAlgorithmProvider(ctypes.byref(self._h_alg), "AES", None, 0)
+        if status != 0:
+            raise RuntimeError(f"BCryptOpenAlgorithmProvider failed: {status:#x}")
+        mode = ("ChainingModeCBC\x00").encode("utf-16-le")
+        status = _bcrypt.BCryptSetProperty(self._h_alg, "ChainingMode", mode, len(mode), 0)
+        if status != 0:
+            _bcrypt.BCryptCloseAlgorithmProvider(self._h_alg, 0)
+            raise RuntimeError(f"BCryptSetProperty failed: {status:#x}")
+        status = _bcrypt.BCryptGenerateSymmetricKey(
+            self._h_alg, ctypes.byref(self._h_key), None, 0, self._key, len(self._key), 0
+        )
+        if status != 0:
+            _bcrypt.BCryptCloseAlgorithmProvider(self._h_alg, 0)
+            raise RuntimeError(f"BCryptGenerateSymmetricKey failed: {status:#x}")
+        return self
+
+    def __exit__(self, *exc):
+        if self._h_key:
+            _bcrypt.BCryptDestroyKey(self._h_key)
+        if self._h_alg:
+            _bcrypt.BCryptCloseAlgorithmProvider(self._h_alg, 0)
+
+    def decrypt(self, iv: bytes, data: bytes) -> bytes:
+        ctypes.memmove(self._iv_buf, iv, IV_SZ)
+        out_buf = self._out_buf if len(data) <= PAGE_SZ else ctypes.create_string_buffer(len(data))
+        status = _bcrypt.BCryptDecrypt(
+            self._h_key, data, len(data), None,
+            self._iv_buf, IV_SZ,
+            out_buf, len(out_buf), ctypes.byref(self._res_len), 0,
+        )
+        if status != 0:
+            raise RuntimeError(f"BCryptDecrypt failed: {status:#x}")
+        return out_buf.raw[: self._res_len.value]
+
+
 def aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     """AES-256-CBC 解密（无 padding），走 CNG 的 bcrypt.dll。"""
-    h_alg = wt.HANDLE()
-    status = _bcrypt.BCryptOpenAlgorithmProvider(ctypes.byref(h_alg), "AES", None, 0)
-    if status != 0:
-        raise RuntimeError(f"BCryptOpenAlgorithmProvider failed: {status:#x}")
-    try:
-        mode = ("ChainingModeCBC\x00").encode("utf-16-le")
-        status = _bcrypt.BCryptSetProperty(h_alg, "ChainingMode", mode, len(mode), 0)
-        if status != 0:
-            raise RuntimeError(f"BCryptSetProperty failed: {status:#x}")
-
-        h_key = wt.HANDLE()
-        status = _bcrypt.BCryptGenerateSymmetricKey(h_alg, ctypes.byref(h_key), None, 0, key, len(key), 0)
-        if status != 0:
-            raise RuntimeError(f"BCryptGenerateSymmetricKey failed: {status:#x}")
-        try:
-            iv_buf = ctypes.create_string_buffer(iv, len(iv))
-            out_buf = ctypes.create_string_buffer(len(data))
-            result_len = ctypes.c_ulong(0)
-            status = _bcrypt.BCryptDecrypt(
-                h_key, data, len(data), None,
-                iv_buf, len(iv),
-                out_buf, len(out_buf), ctypes.byref(result_len), 0,
-            )
-            if status != 0:
-                raise RuntimeError(f"BCryptDecrypt failed: {status:#x}")
-            return out_buf.raw[: result_len.value]
-        finally:
-            _bcrypt.BCryptDestroyKey(h_key)
-    finally:
-        _bcrypt.BCryptCloseAlgorithmProvider(h_alg, 0)
+    with _AesCbcSession(key) as sess:
+        return sess.decrypt(iv, data)
 
 
 # ============================================================
@@ -349,65 +368,58 @@ def _scan_windows_v411_config_cipher(
         struct.pack("<Q", addr) + struct.pack("<Q", len(WINDOWS_CONFIG_CIPHER_NAME))
         for addr in needle_addresses
     ]
+    pair_regex = re.compile(b"|".join(re.escape(p) for p in pair_patterns))
     seen_config_ptrs: set[int] = set()
     seen_candidates: set[tuple[str, str | None]] = set()
 
     for base, data in _iter_windows_region_chunks(regions, read_region, overlap=0x80):
         if not remaining_salts:
             break
-        for pattern in pair_patterns:
-            pos = data.find(pattern)
-            while pos >= 0:
-                stats["string_object_refs"] += 1
-                qaddr = base + pos
-                node_base = qaddr - 0x10
-                node = read_mem(node_base, 0x50)
-                if not node or len(node) < 0x40:
-                    pos = data.find(pattern, pos + 1)
-                    continue
-                if _u64_from(node, 0x10) not in needle_addresses or _u64_from(node, 0x18) != len(WINDOWS_CONFIG_CIPHER_NAME):
-                    pos = data.find(pattern, pos + 1)
-                    continue
-                config_ptr = _u64_from(node, 0x28)
-                if not (0x10000 <= config_ptr < WINDOWS_MAX_USER_ADDRESS):
-                    pos = data.find(pattern, pos + 1)
-                    continue
-                stats["node_candidates"] += 1
-                seen_config_ptrs.add(config_ptr)
+        for match in pair_regex.finditer(data):
+            pos = match.start()
+            stats["string_object_refs"] += 1
+            qaddr = base + pos
+            node_base = qaddr - 0x10
+            node = read_mem(node_base, 0x50)
+            if not node or len(node) < 0x40:
+                continue
+            if _u64_from(node, 0x10) not in needle_addresses or _u64_from(node, 0x18) != len(WINDOWS_CONFIG_CIPHER_NAME):
+                continue
+            config_ptr = _u64_from(node, 0x28)
+            if not (0x10000 <= config_ptr < WINDOWS_MAX_USER_ADDRESS):
+                continue
+            stats["node_candidates"] += 1
+            seen_config_ptrs.add(config_ptr)
 
-                obj = read_mem(config_ptr + 0x88, 0x28)
-                if not obj or len(obj) < 0x18:
-                    pos = data.find(pattern, pos + 1)
+            obj = read_mem(config_ptr + 0x88, 0x28)
+            if not obj or len(obj) < 0x18:
+                continue
+            data_ptr = _u64_from(obj, 0x8)
+            data_len = _u64_from(obj, 0x10)
+            if not (0 < data_len <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= data_ptr < WINDOWS_MAX_USER_ADDRESS):
+                continue
+            blob = read_mem(data_ptr, int(data_len))
+            if not blob or len(blob) != data_len:
+                continue
+            if data_len == 99:
+                stats["blob99_count"] += 1
+            for enc_key_hex, embedded_salt in _windows_v411_config_key_candidates(blob):
+                candidate = (enc_key_hex, embedded_salt)
+                if candidate in seen_candidates:
                     continue
-                data_ptr = _u64_from(obj, 0x8)
-                data_len = _u64_from(obj, 0x10)
-                if not (0 < data_len <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= data_ptr < WINDOWS_MAX_USER_ADDRESS):
-                    pos = data.find(pattern, pos + 1)
-                    continue
-                blob = read_mem(data_ptr, int(data_len))
-                if not blob or len(blob) != data_len:
-                    pos = data.find(pattern, pos + 1)
-                    continue
-                if data_len == 99:
-                    stats["blob99_count"] += 1
-                for enc_key_hex, embedded_salt in _windows_v411_config_key_candidates(blob):
-                    candidate = (enc_key_hex, embedded_salt)
-                    if candidate in seen_candidates:
-                        continue
-                    seen_candidates.add(candidate)
-                    stats["candidate_count"] += 1
-                    matched = _verify_windows_direct_key_candidate(
-                        enc_key_hex,
-                        embedded_salt,
-                        db_files,
-                        salt_to_dbs,
-                        key_map,
-                        remaining_salts,
-                    )
-                    if matched:
-                        stats["verified_candidates"] += 1
-                        stats["matched_salts"] += matched
-                pos = data.find(pattern, pos + 1)
+                seen_candidates.add(candidate)
+                stats["candidate_count"] += 1
+                matched = _verify_windows_direct_key_candidate(
+                    enc_key_hex,
+                    embedded_salt,
+                    db_files,
+                    salt_to_dbs,
+                    key_map,
+                    remaining_salts,
+                )
+                if matched:
+                    stats["verified_candidates"] += 1
+                    stats["matched_salts"] += matched
 
     stats["config_ptr_candidates"] = len(seen_config_ptrs)
     if stats["matched_salts"]:
@@ -785,8 +797,16 @@ def _save_results(db_files: list, salt_to_dbs: dict, key_map: dict, db_dir: str,
 # ============================================================
 
 def auto_detect_db_dir() -> str | None:
-    """读取 %APPDATA%\\Tencent\\xwechat\\config\\*.ini 找到数据根目录，
-    再匹配 xwechat_files\\*\\db_storage。"""
+    """优先复用 common.detect_wechat_db_dir（支持绿色版+UTF-16 ini），不可用时回退内置探测。"""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from common import detect_wechat_db_dir
+        db_dir, _ = detect_wechat_db_dir()
+        if db_dir:
+            return db_dir
+    except Exception:
+        pass
+
     appdata = os.environ.get("APPDATA", "")
     config_dir = os.path.join(appdata, "Tencent", "xwechat", "config")
     if not os.path.isdir(config_dir):
@@ -818,15 +838,16 @@ def auto_detect_db_dir() -> str | None:
 # Database Decryption
 # ============================================================
 
-def _decrypt_page(enc_key: bytes, page_data: bytes, pgno: int) -> bytes:
+def _decrypt_page(enc_key: bytes, page_data: bytes, pgno: int, decrypt_fn=None) -> bytes:
     iv = page_data[PAGE_SZ - RESERVE_SZ: PAGE_SZ - RESERVE_SZ + IV_SZ]
+    fn = decrypt_fn or (lambda i, d: aes_cbc_decrypt(enc_key, i, d))
     if pgno == 1:
         encrypted = page_data[SALT_SZ: PAGE_SZ - RESERVE_SZ]
-        decrypted = aes_cbc_decrypt(enc_key, iv, encrypted)
+        decrypted = fn(iv, encrypted)
         return bytes(SQLITE_HDR + decrypted + b"\x00" * RESERVE_SZ)
     else:
         encrypted = page_data[: PAGE_SZ - RESERVE_SZ]
-        decrypted = aes_cbc_decrypt(enc_key, iv, encrypted)
+        decrypted = fn(iv, encrypted)
         return decrypted + b"\x00" * RESERVE_SZ
 
 
@@ -857,7 +878,7 @@ def _decrypt_database(db_path: str, out_path: str, enc_key: bytes) -> bool:
     _print(f"  HMAC OK, {total_pages} pages")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
-    with open(db_path, "rb") as fin, open(out_path, "wb") as fout:
+    with _AesCbcSession(enc_key) as sess, open(db_path, "rb") as fin, open(out_path, "wb") as fout:
         for pgno in range(1, total_pages + 1):
             page = fin.read(PAGE_SZ)
             if len(page) < PAGE_SZ:
@@ -865,14 +886,39 @@ def _decrypt_database(db_path: str, out_path: str, enc_key: bytes) -> bool:
                     page = page + b"\x00" * (PAGE_SZ - len(page))
                 else:
                     break
-            fout.write(_decrypt_page(enc_key, page, pgno))
+            fout.write(_decrypt_page(enc_key, page, pgno, sess.decrypt))
             if pgno % 10000 == 0:
                 _print(f"  进度: {pgno}/{total_pages} ({100 * pgno / total_pages:.1f}%)")
 
     return True
 
 
-def decrypt_all(db_dir: str, out_dir: str, keys_file: str) -> dict:
+def _is_valid_sqlite(path: str) -> bool:
+    if not os.path.isfile(path) or os.path.getsize(path) < PAGE_SZ:
+        return False
+    try:
+        import sqlite3
+        conn = sqlite3.connect(path)
+        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+def _is_up_to_date(src_path: str, out_path: str) -> bool:
+    if not os.path.isfile(out_path) or not os.path.isfile(src_path):
+        return False
+    src_sz = os.path.getsize(src_path)
+    expected_sz = ((src_sz + PAGE_SZ - 1) // PAGE_SZ) * PAGE_SZ
+    if os.path.getsize(out_path) != expected_sz:
+        return False
+    if os.path.getmtime(out_path) < os.path.getmtime(src_path):
+        return False
+    return _is_valid_sqlite(out_path)
+
+
+def decrypt_all(db_dir: str, out_dir: str, keys_file: str, incremental: bool = False) -> dict:
     _print("=" * 60)
     _print("  WeChat 数据库解密器 (Windows)")
     _print("=" * 60)
@@ -900,13 +946,18 @@ def decrypt_all(db_dir: str, out_dir: str, keys_file: str) -> dict:
     success = failed = 0
     total_bytes = 0
     for rel, path, sz in db_files:
+        out_path = os.path.join(out_dir, rel)
+        if incremental and _is_up_to_date(path, out_path):
+            _print(f"跳过最新已解密: {rel}")
+            success += 1
+            total_bytes += sz
+            continue
         key_info = _get_key_info(keys, rel)
         if not key_info:
             _print(f"SKIP: {rel} (无密钥)")
             failed += 1
             continue
         enc_key = bytes.fromhex(key_info["enc_key"])
-        out_path = os.path.join(out_dir, rel)
         _print(f"解密: {rel} ({sz / 1024 / 1024:.1f}MB) ...", end=" ")
         if _decrypt_database(path, out_path, enc_key):
             try:
@@ -1006,7 +1057,7 @@ def cmd_decrypt(args: argparse.Namespace) -> None:
     if not db_dir:
         _print("[ERROR] 未能确定数据库目录，请使用 --db-dir 手动指定")
         sys.exit(1)
-    decrypt_all(db_dir, args.output, args.keys)
+    decrypt_all(db_dir, args.output, args.keys, incremental=args.incremental)
 
 
 def main() -> None:
@@ -1034,6 +1085,7 @@ def main() -> None:
     decrypt_cmd.add_argument("--db-dir")
     decrypt_cmd.add_argument("--keys", default="all_keys.json")
     decrypt_cmd.add_argument("--output", default="decrypted")
+    decrypt_cmd.add_argument("--incremental", action="store_true", help="跳过输出目录中已解密且可打开的库")
 
     args = parser.parse_args()
     if args.verbose:

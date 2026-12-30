@@ -53,12 +53,23 @@ def find_file(dec, name):
     return None
 
 
+_ZSTD_DEC = None
+_ZSTD_MISSING = False
+
+
 def try_zstd(data):
-    try:
-        import zstandard
-        return zstandard.ZstdDecompressor().decompress(data).decode("utf-8", errors="replace")
-    except ImportError:
+    global _ZSTD_DEC, _ZSTD_MISSING
+    if _ZSTD_MISSING:
         return None
+    if _ZSTD_DEC is None:
+        try:
+            import zstandard
+            _ZSTD_DEC = zstandard.ZstdDecompressor()
+        except ImportError:
+            _ZSTD_MISSING = True
+            return None
+    try:
+        return _ZSTD_DEC.decompress(data).decode("utf-8", errors="replace")
     except Exception:
         return ""
 
@@ -297,28 +308,33 @@ def main():
         # 只与"前面的库"比对去重：同一库内的行本身就是不同记录，绝不能互删
         # （早期版本按 (时间,发送者,内容长度) 全库去重，会误删同秒同人的不同消息，实测少 1~4 条）
         # 本库 Name2Id = rid→username 权威映射（实测与前缀 21469 条 0 冲突；rid 局部于库）
+        conn = sqlite3.connect(db)
+        conn.row_factory = sqlite3.Row
         try:
-            n2i = {r["rid"]: r["user_name"] for r in q(db, "SELECT rowid rid, user_name FROM Name2Id")}
-        except Exception:
-            n2i = {}
-        all_n2i_users.update(n2i.values())
-        cur = set()
-        for r in q(db, f"SELECT * FROM {t}"):
-            c = r["message_content"]
-            if isinstance(c, bytes):
-                ch = hashlib.md5(c).hexdigest()
-            elif c is None:
-                ch = ""
-            else:
-                ch = hashlib.md5(str(c).encode("utf-8", "replace")).hexdigest()
-            key = (r["create_time"], r["real_sender_id"], ch)
-            if key in seen:      # 前面的库已收录 -> 跨库重复，跳过
-                continue
-            cur.add(key)
-            d = dict(r)
-            d["local_u"] = n2i.get(r["real_sender_id"]) or ""
-            all_rows.append(d)
-        seen |= cur
+            try:
+                n2i = {r["rid"]: r["user_name"] for r in conn.execute("SELECT rowid rid, user_name FROM Name2Id")}
+            except Exception:
+                n2i = {}
+            all_n2i_users.update(n2i.values())
+            cur = set()
+            for r in conn.execute(f"SELECT local_type, real_sender_id, create_time, sort_seq, message_content FROM {t}"):
+                c = r["message_content"]
+                if isinstance(c, bytes):
+                    ch = hashlib.md5(c).hexdigest()
+                elif c is None:
+                    ch = ""
+                else:
+                    ch = hashlib.md5(str(c).encode("utf-8", "replace")).hexdigest()
+                key = (r["create_time"], r["real_sender_id"], ch)
+                if key in seen:      # 前面的库已收录 -> 跨库重复，跳过
+                    continue
+                cur.add(key)
+                d = dict(r)
+                d["local_u"] = n2i.get(r["real_sender_id"]) or ""
+                all_rows.append(d)
+            seen |= cur
+        finally:
+            conn.close()
     all_rows.sort(key=lambda r: (r["create_time"], r["sort_seq"] or 0))
 
     # ---- 完整性自检：把时间跨度打出来，让"漏数据"无处藏身（旧版静默失败，只显示条数看不出少了几个月）
@@ -397,15 +413,19 @@ def main():
         else:
             text = f"[{label}]"
         # 归一化 + 前缀提取（明文分支在这里取到发信人）
+        raw_xml = None
         if isinstance(text, str):
             text = text.replace("\r\n", "\n")
             p, text = split_prefix(text, known_users)
             sender_u = sender_u or p
-            # 明文存储的富文本 XML 同样走摘要（审计 E8：不依赖"富文本必被压缩"的实测规律）
-            if text.lstrip().startswith("<"):
+            if re.match(r"^\s*<(?:msg|appmsg|\?xml)\b", text):
+                raw_xml = text
+                # 明文存储的富文本 XML 同样走摘要（审计 E8：不依赖"富文本必被压缩"的实测规律）
                 title, des = rich_text_summary(text)
                 if title or des:
                     text = f"[{label}] " + " | ".join(x for x in (title, des) if x)
+                else:
+                    text = f"[{label}]"
         text = (text or "").replace("\r", "").strip()
         # 发信人：内容前缀（真身）> 本库 Name2Id。绝不用全局 name2id 兜底（小号雷区，踩坑#20）
         u = sender_u or r["local_u"]
@@ -414,15 +434,19 @@ def main():
             senders.add(u)      # 系统消息/拍一拍无发信人，不进统计
         msgs.append((uname, ts, u or "", mt,
                      1 if (mt in (10000, 10002) or mt == 266287972401) else 0, text))
-        # Roadmap 1.1：媒体元数据提取（在 text 归一化后、摘要化前抓原始 XML 字段）
-        if args.media_index:
-            mm = extract_media_meta(mt, text)
+        # Roadmap 1.1：媒体元数据提取（必须在 rich_text_summary 摘要化前抓原始 XML 字段）
+        if args.media_index and raw_xml:
+            mm = extract_media_meta(mt, raw_xml)
             if mm:
                 mtype, fname, size, dur, md5v = mm
                 local_path = None
-                if mtype == "file" and fname and hl_idx:
-                    meta = hl_idx.get(fname)
-                    if meta:
+                if mtype == "file" and fname:
+                    if media_root:
+                        ym = datetime.fromtimestamp(ts).strftime("%Y-%m")
+                        cand_file = os.path.join(media_root, "file", ym, fname)
+                        if os.path.isfile(cand_file):
+                            local_path = cand_file
+                    if not local_path and hl_idx and fname in hl_idx:
                         local_path = f"file:{fname}"
                 media_rows.append((uname, ts, u or "", mtype, fname, size, dur,
                                    md5v, local_path))

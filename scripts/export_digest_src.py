@@ -6,14 +6,16 @@ export_digest_src.py — 群刊管线第①步：导出群聊全量文本，按�
   python export_digest_src.py --group 群名片段 [--db 路径] [--out 切片目录]
 输出: <out>\<YYYY-MM>.txt，每行 "DD日 HH:MM 昵称: [标签]正文"
 """
-import sqlite3, os, re, sys, argparse
+import sqlite3, os, sys, argparse
 import time as _t
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import PREFIX_RE, fetch_unique_group, safe_group_name
 
 # 统计底座库（wechat_stats.db）：由 Wechat-Memoir 第一阶段（wx_export.py --sqlite）产出。
 # 发布版不写默认值 —— 必须用 --db 显式指定（数据与程序分离，跨机器通用）。
 DEFAULT_DB = None
 TYPE_TAG = {3:"[图片]",34:"[语音]",43:"[视频]",47:"[表情]",48:"[位置]",42:"[名片]"}
-PREFIX_RE = re.compile(r"^\[类型\d+\]\s*")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -31,12 +33,8 @@ def main():
                  "    请先用 wx_export.py --sqlite 生成该库，或检查 --db 路径是否正确。")
 
     conn = sqlite3.connect(a.db); conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT room_id,name FROM groups").fetchall()
-    hits = [r for r in rows if a.group in r["name"]]
-    if len(hits) != 1:
-        sys.exit(f"群名片段『{a.group}』命中 {len(hits)} 个, 需唯一。可选: " + " / ".join(r["name"] for r in rows))
-    room, name = hits[0]["room_id"], hits[0]["name"]
-    safe = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", name).strip("_")
+    room, name = fetch_unique_group(conn, a.group)
+    safe = safe_group_name(name)
     # 审计 D9：--db 是相对路径时 dirname 为空串，切片会落到 CWD 而不是库目录
     db_dir = os.path.dirname(os.path.abspath(a.db))
     out = a.out or os.path.join(db_dir, ".workbuddy", "digest_src", safe)
@@ -46,13 +44,19 @@ def main():
     msgs = conn.execute(
         "SELECT ts,sender,local_type,is_system,content FROM messages "
         "WHERE room_id=? AND is_system=0 ORDER BY ts", (room,)).fetchall()
+    conn.close()
     buckets = {}
     for m in msgs:
         lt = _t.localtime(m["ts"]); ym = _t.strftime("%Y-%m", lt)
         nm = nick.get(m["sender"], m["sender"] or "—")
-        body = PREFIX_RE.sub("", m["content"] or "").strip() or TYPE_TAG.get(m["local_type"], "[复合消息]")
+        body = PREFIX_RE.sub("", m["content"] or "").strip()
         tag = "" if m["local_type"] == 1 else TYPE_TAG.get(
             m["local_type"], "[引用]" if m["local_type"] == 244813135921 else "[卡片]")
+        if not body:
+            body = tag or "[复合消息]"
+            tag = ""
+        elif tag and (body.startswith(tag) or (m["local_type"] not in TYPE_TAG and body.startswith("["))):
+            tag = ""
         buckets.setdefault(ym, []).append(
             f"{lt.tm_mday:02d}日 {lt.tm_hour:02d}:{lt.tm_min:02d} {nm}: {tag}{body}")
     for ym, lines in sorted(buckets.items()):
