@@ -27,8 +27,19 @@ def load(conn, room):
     msgs = conn.execute(
         "SELECT ts,sender,local_type,is_system,content FROM messages WHERE room_id=? ORDER BY ts",
         (room,)).fetchall()
-    nick = {r["username"]: r["nickname"] for r in conn.execute(
-        "SELECT username,nickname FROM members WHERE room_id=?", (room,))}
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(members)")}
+    has_ext = {"wx_nick", "remark"} <= cols
+    nick = {}
+    wx_nick = {}
+    remark_map = {}
+    if has_ext:
+        for r in conn.execute("SELECT username,nickname,wx_nick,remark FROM members WHERE room_id=?", (room,)):
+            nick[r["username"]] = r["nickname"]
+            if r["wx_nick"]: wx_nick[r["username"]] = r["wx_nick"]
+            if r["remark"]: remark_map[r["username"]] = r["remark"]
+    else:
+        nick = {r["username"]: r["nickname"] for r in conn.execute(
+            "SELECT username,nickname FROM members WHERE room_id=?", (room,))}
     # 媒体索引（Roadmap 1.3-1.5）：表可缺省（老库无 media 表 = 无媒体版块）
     media = []
     try:
@@ -37,10 +48,23 @@ def load(conn, room):
             "FROM media WHERE room_id=? ORDER BY ts", (room,)).fetchall()
     except sqlite3.OperationalError:
         pass
-    # 全库昵称（不限本群）：digest 正文可能引用跨群人名（如"隔壁群某某"），审计按全库扫
-    all_nicknames = [r[0] for r in conn.execute(
-        "SELECT DISTINCT nickname FROM members WHERE nickname IS NOT NULL")]
-    return g, msgs, nick, media, all_nicknames
+    # 全库昵称与个人备注（不限本群）：用于隐私审计全库扫描与自动去备注化
+    all_nicknames = set()
+    private_remarks = {}
+    if has_ext:
+        for r in conn.execute("SELECT nickname, wx_nick, remark FROM members"):
+            for col in ("nickname", "wx_nick", "remark"):
+                v = (r[col] or "").strip()
+                if v:
+                    all_nicknames.add(v)
+            rm = (r["remark"] or "").strip()
+            wn = (r["wx_nick"] or "").strip()
+            if rm and wn and rm != wn:
+                private_remarks[rm] = wn
+    else:
+        for r in conn.execute("SELECT DISTINCT nickname FROM members WHERE nickname IS NOT NULL"):
+            all_nicknames.add(r[0])
+    return g, msgs, nick, media, sorted(all_nicknames), wx_nick, remark_map, private_remarks
 
 def compute(g, msgs, nick):
     chat = [m for m in msgs if not m["is_system"]]
@@ -567,33 +591,52 @@ _SURNAMES = ("赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕
              "饶空曾毋沙乜养鞠须丰巢关蒯相查后荆红游竺权逯盖益桓")
 
 def privacy_audit(html, st):
-    """产物级真名扫描：members 全表昵称按「姓+1~2字」模式筛 → HTML 逐字匹配。
-    返回命中昵称列表。花名/成语类误报（如"花开富贵"）由调用方在 digest.rename 之外
-    用 digest.privacy_whitelist 白名单豁免。"""
+    """产物级隐私扫描：
+    1) members 全表昵称按「姓+1~2字」模式筛 → 可见文本逐字匹配；
+    2) 所有个人备注名（remark != wx_nick）全量扫描（绕开姓氏表盲区如罕姓备注）。
+    先剥离 <style> / JS <script> / base64 图片串避免 CSS/base64 误报（如 dora 撞进 base64）。
+    花名/成语类误报由 digest.privacy_whitelist 白名单豁免。"""
     import re as _re
+    scan_html = _re.sub(r"<style\b[^>]*>[\s\S]*?</style>", " ", html, flags=_re.I)
+    scan_html = _re.sub(r'<script(?![^>]*type=["\']application/json["\'])[^>]*>[\s\S]*?</script>', " ", scan_html, flags=_re.I)
+    scan_html = _re.sub(r"data:image/[^\"'\s>]+", " ", scan_html, flags=_re.I)
     digest_whitelist = st.get("_privacy_whitelist") or set()
     pat = _re.compile(rf"^[{_SURNAMES}][\u4e00-\u9fa5]{{1,2}}$")
     hits = []
     for nm in st.get("_all_nicknames") or []:
-        if nm and pat.match(nm) and nm not in digest_whitelist and nm in html:
+        if nm and pat.match(nm) and nm not in digest_whitelist and nm in scan_html:
             hits.append(nm)
+    for rm in st.get("_private_remarks") or []:
+        if not rm or rm in digest_whitelist:
+            continue
+        if rm.isascii():
+            if len(rm) >= 3 and _re.search(rf"(?<![A-Za-z0-9_]){_re.escape(rm)}(?![A-Za-z0-9_])", scan_html):
+                hits.append(rm)
+        elif len(rm) >= 2 and rm in scan_html:
+            hits.append(rm)
     return sorted(set(hits))
 
 
 def build(st, digest):
     g = st["g"]
     mx_day = max(st["daily"], key=lambda k: st["daily"][k])
-    # 隐私匿名（digest.rename）：真名/昵称 -> 代号，作用于页面所有名字出口
-    # （发言榜、群像判词卡、语录署名、正文提及）。键 = 库内昵称原文（可只写真名部分，
-    # 做子串匹配，覆盖"真名-后缀"类群名片）；值 = 页面展示代号。
-    # 页面会在 footer 注明已匿名处理。未配置时零影响（老 digest 照常渲染）。
-    rename_map = digest.get("rename") or {}
+    # 隐私匿名：自动将个人备注名(remark)回退为公开微信昵称(wx_nick)，再叠加 digest.rename。
+    # 页面会在 footer/导语注明已匿名处理。
+    auto_remarks = st.get("_remark_to_wxnick") or {}
+    rename_map = dict(auto_remarks)
+    rename_map.update(digest.get("rename") or {})
+    sorted_rename = sorted(
+        [(k, v) for k, v in rename_map.items() if k],
+        key=lambda kv: -len(kv[0]),
+    )
 
     def anon(nm):
         if not rename_map or not nm:
             return nm
-        for k, v in rename_map.items():
-            if k and k in nm:
+        if nm in rename_map:
+            return rename_map[nm]
+        for k, v in sorted_rename:
+            if len(k) >= 2 and k in nm:
                 return v
         return nm
 
@@ -611,8 +654,8 @@ def build(st, digest):
     def _apply_rename(s):
         if not rename_map or not s:
             return s
-        for k, v in rename_map.items():
-            if k:
+        for k, v in sorted_rename:
+            if len(k) >= 2:
                 s = s.replace(k, v)
         return s
 
@@ -842,11 +885,13 @@ def main():
     workdir = a.workdir or os.path.join(db_dir, ".workbuddy", "insights")
     conn = sqlite3.connect(a.db); conn.row_factory = sqlite3.Row
     room, name = fetch_unique_group(conn, a.group)
-    g, msgs, nick, media, all_nicks = load(conn, room)
+    g, msgs, nick, media, all_nicks, wx_nick, remark_map, private_remarks = load(conn, room)
     conn.close()
     st = compute(g, msgs, nick)
     st["media"] = media
     st["_all_nicknames"] = all_nicks
+    st["_remark_to_wxnick"] = private_remarks
+    st["_private_remarks"] = sorted(private_remarks.keys())
     safe = safe_group_name(name)
     digest_path = os.path.join(workdir, f"{safe}_digest.json")
     if not os.path.exists(digest_path):

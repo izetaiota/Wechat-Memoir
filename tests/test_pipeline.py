@@ -56,13 +56,14 @@ class TestWechatMemoirPipeline(unittest.TestCase):
             ("wxid_alice", "张三丰", ""),
             ("wxid_bob", "测试Bot(客服)", ""),
             ("legacy_user01", "花名阿明", ""),
+            ("wxid_remarked", "花名小星", "罕某"),
             (self.room, self.gname, ""),
         ]
         for u, n, r in users:
             cdb.execute("INSERT INTO contact VALUES(?,?,?)", (u, n, r))
             cdb.execute("INSERT INTO name2id VALUES(?)", (u,))
         room_rid = cdb.execute("SELECT rowid FROM name2id WHERE username=?", (self.room,)).fetchone()[0]
-        for u, _, _ in users[:4]:
+        for u, _, _ in users[:5]:
             mid = cdb.execute("SELECT rowid FROM name2id WHERE username=?", (u,)).fetchone()[0]
             cdb.execute("INSERT INTO chatroom_member VALUES(?,?)", (room_rid, mid))
         cdb.commit()
@@ -89,7 +90,7 @@ class TestWechatMemoirPipeline(unittest.TestCase):
             CREATE TABLE Name2Id(user_name TEXT, is_session INTEGER);
             CREATE TABLE {tbl}(local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, sort_seq INTEGER, message_content BLOB);
         """)
-        for u, s in [("wxid_me", 1), ("wxid_alice", 0), ("wxid_bob", 0), ("legacy_user01", 0)]:
+        for u, s in [("wxid_me", 1), ("wxid_alice", 0), ("wxid_bob", 0), ("legacy_user01", 0), ("wxid_remarked", 0)]:
             m0.execute("INSERT INTO Name2Id VALUES(?,?)", (u, s))
         m0.executemany(f"INSERT INTO {tbl} VALUES(?,?,?,?,?)", [
             (1, 1, base_ts, 1, b"Hello everyone, let's test 600519 and \xe8\xb4\xb5\xe5\xb7\x9e\xe8\x8c\x85\xe5\x8f\xb0 today!"),
@@ -97,7 +98,8 @@ class TestWechatMemoirPipeline(unittest.TestCase):
             (49, 2, base_ts + 120, 3, zctx.compress(b"wxid_alice:\n<msg><appmsg><title>\xe6\xb5\x8b\xe8\xaf\x95\xe6\x8a\xa5\xe5\x91\x8a.pdf</title><type>6</type><totallen>2048000</totallen></appmsg></msg>")),
             (47, 3, base_ts + 180, 4, zctx.compress(b'wxid_bob:\n<msg><emoji md5="0123456789abcdef0123456789abcdef" len="12345" /></msg>')),
             (43, 4, base_ts + 240, 5, b'legacy_user01:\n<msg><videomsg aeskey="fedcba9876543210fedcba9876543210" playlength="45" length="1048576" /></msg>'),
-            (10000, 1, base_ts + 300, 6, b"system notice"),
+            (1, 5, base_ts + 260, 6, b"wxid_remarked:\n\xe6\x88\x91\xe6\x98\xaf\xe8\x8a\xb1\xe5\x90\x8d\xe5\xb0\x8f\xe6\x98\x9f"),
+            (10000, 1, base_ts + 300, 7, b"system notice"),
         ])
         m0.commit()
         m0.close()
@@ -206,9 +208,26 @@ class TestWechatMemoirPipeline(unittest.TestCase):
             html = f.read()
         self.assertNotIn("张三丰", html)
         self.assertIn("张大侠", html)
+        self.assertNotIn("罕某", html)
+        self.assertIn("花名小星", html)
         self.assertNotIn('href="#graph"', html)
         self.assertIn('href="#gallery"', html)
         self.assertIn("（1 张 ·", html)
+
+    def test_08_private_remark_audit_catches_rare_surname(self):
+        import render_group_page as rgp
+        hits = rgp.privacy_audit("<div>发言人：罕某</div>", {
+            "_all_nicknames": ["罕某", "花名小星"],
+            "_private_remarks": ["罕某"],
+            "_privacy_whitelist": set(),
+        })
+        self.assertEqual(hits, ["罕某"])
+        no_hits = rgp.privacy_audit('<img src="data:image/jpeg;base64,ABCdoraXYZ">', {
+            "_all_nicknames": [],
+            "_private_remarks": ["dora"],
+            "_privacy_whitelist": set(),
+        })
+        self.assertEqual(no_hits, [])
 
     def test_04_extract_stocks_and_missing_group(self):
         self._export_stats_db()
@@ -290,6 +309,8 @@ class TestWechatMemoirPipeline(unittest.TestCase):
             html = f.read()
         self.assertNotIn("张三丰", html)
         self.assertIn("张大侠", html)
+        self.assertNotIn("罕某", html)
+        self.assertIn("花名小星", html)
         self.assertIn("btn-save-poster", html)
 
 

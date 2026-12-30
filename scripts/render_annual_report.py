@@ -55,13 +55,20 @@ def _detect_default_year(conn, room_id: str) -> int:
 
 
 def _make_anon(rename_map: dict, whitelist: set):
+    sorted_rename = sorted(
+        [(k, v) for k, v in (rename_map or {}).items() if k],
+        key=lambda kv: -len(kv[0]),
+    )
+
     def anon(nm: str) -> str:
         if not nm:
             return nm
         out = nm
         if rename_map:
-            for k, v in rename_map.items():
-                if k and k in out:
+            if out in rename_map:
+                return rename_map[out]
+            for k, v in sorted_rename:
+                if len(k) >= 2 and k in out:
                     return v
         # 若裸名字本身撞真实姓名正则且未配置 rename/白名单，做末字脱敏防止泄露
         stripped = re.split(r"[-—·\s]+", out)[-1]
@@ -73,8 +80,8 @@ def _make_anon(rename_map: dict, whitelist: set):
     def anon_text(s: str) -> str:
         if not s or not rename_map:
             return s
-        for k, v in rename_map.items():
-            if k:
+        for k, v in sorted_rename:
+            if len(k) >= 2:
                 s = s.replace(k, v)
         return s
 
@@ -85,13 +92,32 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
     t0, t1 = _year_bounds(year)
     pt0, pt1 = _year_bounds(year - 1)
 
-    nick = {
-        r["username"]: r["nickname"]
-        for r in conn.execute("SELECT username, nickname FROM members WHERE room_id=?", (room_id,))
-    }
-    all_nicks = [
-        r[0] for r in conn.execute("SELECT DISTINCT nickname FROM members WHERE nickname IS NOT NULL")
-    ]
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(members)")}
+    has_ext = {"wx_nick", "remark"} <= cols
+    nick = {}
+    private_remarks = {}
+    all_nicks_set = set()
+    if has_ext:
+        for r in conn.execute("SELECT username, nickname, wx_nick, remark FROM members WHERE room_id=?", (room_id,)):
+            nick[r["username"]] = r["nickname"]
+        for r in conn.execute("SELECT nickname, wx_nick, remark FROM members"):
+            for col in ("nickname", "wx_nick", "remark"):
+                v = (r[col] or "").strip()
+                if v:
+                    all_nicks_set.add(v)
+            rm = (r["remark"] or "").strip()
+            wn = (r["wx_nick"] or "").strip()
+            if rm and wn and rm != wn:
+                private_remarks[rm] = wn
+    else:
+        nick = {
+            r["username"]: r["nickname"]
+            for r in conn.execute("SELECT username, nickname FROM members WHERE room_id=?", (room_id,))
+        }
+        all_nicks_set = {
+            r[0] for r in conn.execute("SELECT DISTINCT nickname FROM members WHERE nickname IS NOT NULL")
+        }
+    all_nicks = sorted(all_nicks_set)
     prev_valid = conn.execute(
         "SELECT COUNT(*) FROM messages WHERE room_id=? AND is_system=0 AND ts>=? AND ts<?",
         (room_id, pt0, pt1),
@@ -110,7 +136,8 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
         sys.exit(f"[x] 群「{gname}」在 {year} 年没有有效消息。")
 
     excl = set(digest.get("exclude") or [])
-    rename_map = digest.get("rename") or {}
+    rename_map = dict(private_remarks)
+    rename_map.update(digest.get("rename") or {})
     whitelist = set(digest.get("privacy_whitelist") or [])
     anon, anon_text = _make_anon(rename_map, whitelist)
 
@@ -311,6 +338,7 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
         "persona_badge": persona_badge,
         "gallery_dir": (digest.get("gallery") or {}).get("dir"),
         "_all_nicknames": all_nicks,
+        "_private_remarks": sorted(private_remarks.keys()),
         "_privacy_whitelist": whitelist,
     }
 

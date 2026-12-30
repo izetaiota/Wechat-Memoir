@@ -165,11 +165,14 @@ def build_hardlink_bridge(dec_dir):
     return idx
 
 
-def sqlite_out(path, room_id, gname, member_names, senders, nick, msgs, media_rows=None):
+def sqlite_out(path, room_id, gname, member_names, senders, nick, msgs,
+               media_rows=None, wx_nick=None, remark_map=None):
     """写统计底座库：groups/members/messages 三张表 + media 媒体索引表（可缺省）。
     messages 整群重写（幂等、防重复导出翻倍，且不用 UNIQUE 去重——同秒同人同文的
     系统消息会误撞，实测静默丢 18 条，踩坑#21）。media 同样整群重写。"""
     import sqlite3
+    wx_nick = wx_nick or {}
+    remark_map = remark_map or {}
     db = os.path.abspath(path)
     os.makedirs(os.path.dirname(db), exist_ok=True)
     conn = sqlite3.connect(db)
@@ -179,6 +182,7 @@ CREATE TABLE IF NOT EXISTS groups(
   msg_count INTEGER, first_time INTEGER, last_time INTEGER);
 CREATE TABLE IF NOT EXISTS members(
   room_id TEXT, username TEXT, nickname TEXT, is_current INTEGER,
+  wx_nick TEXT DEFAULT '', remark TEXT DEFAULT '',
   PRIMARY KEY(room_id, username));
 CREATE TABLE IF NOT EXISTS messages(
   room_id TEXT, ts INTEGER, sender TEXT, local_type INTEGER,
@@ -190,13 +194,20 @@ CREATE TABLE IF NOT EXISTS media(
   md5 TEXT, local_path TEXT,
   PRIMARY KEY(room_id, ts, sender, media_type, md5));
 CREATE INDEX IF NOT EXISTS idx_media ON media(room_id, ts);""")
+    existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(members)")}
+    if "wx_nick" not in existing_cols:
+        conn.execute("ALTER TABLE members ADD COLUMN wx_nick TEXT DEFAULT ''")
+    if "remark" not in existing_cols:
+        conn.execute("ALTER TABLE members ADD COLUMN remark TEXT DEFAULT ''")
     # 先把该群历史 is_current 全部清零再 upsert 当前名单：退群成员不会永远挂着 1（审计 E5）
     conn.execute("UPDATE members SET is_current=0 WHERE room_id=?", (room_id,))
     conn.executemany(
-        "INSERT INTO members VALUES(?,?,?,?) ON CONFLICT(room_id,username) "
-        "DO UPDATE SET nickname=excluded.nickname, is_current=excluded.is_current",
-        [(room_id, m, nick.get(m, m), 1) for m in sorted(member_names)] +
-        [(room_id, s, nick.get(s, s), 0) for s in sorted(senders) if s not in member_names])
+        "INSERT INTO members(room_id,username,nickname,is_current,wx_nick,remark) VALUES(?,?,?,?,?,?) "
+        "ON CONFLICT(room_id,username) DO UPDATE SET "
+        "nickname=excluded.nickname, is_current=excluded.is_current, "
+        "wx_nick=excluded.wx_nick, remark=excluded.remark",
+        [(room_id, m, nick.get(m, m), 1, wx_nick.get(m, ""), remark_map.get(m, "")) for m in sorted(member_names)] +
+        [(room_id, s, nick.get(s, s), 0, wx_nick.get(s, ""), remark_map.get(s, "")) for s in sorted(senders) if s not in member_names])
     conn.execute("DELETE FROM messages WHERE room_id=?", (room_id,))
     conn.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?)", msgs)
     if media_rows is not None:
@@ -287,8 +298,16 @@ def main():
     # ⚠️ 绝不用 id2name 解析 real_sender_id（踩坑#20）：rid 局部于每个 message 库，
     #    全局 name2id 的 rowid 1~9 是系统账号(floatbottle/mphelper/weixin...)，小号撞车=张冠李戴
     id2name = {r["rid"]: r["username"] for r in q(contact_db, "SELECT rowid rid, username FROM name2id")}
-    nick = {r["username"]: (r["remark"] or r["nick_name"] or r["username"])
-            for r in q(contact_db, "SELECT username, nick_name, remark FROM contact")}
+    wx_nick = {}
+    remark_map = {}
+    nick = {}
+    for r in q(contact_db, "SELECT username, nick_name, remark FROM contact"):
+        u = r["username"]
+        wn = (r["nick_name"] or "").replace("\r", "").replace("\n", " ").strip()
+        rm = (r["remark"] or "").replace("\r", "").replace("\n", " ").strip()
+        wx_nick[u] = wn
+        remark_map[u] = rm
+        nick[u] = rm or wn or u
     # 群成员名单（当前名单）：成员核验与结构化输出共用。
     # chatroom_member.member_id = 全局 name2id.rowid（这个对应关系是对的，踩坑#20）
     member_names = set()
@@ -470,7 +489,8 @@ def main():
     # ---- 结构化输出（统计底座）：与 Markdown 同源同一次解析，字段语义见《数据结构说明.md》
     if args.sqlite:
         sqlite_out(args.sqlite, uname, gname, member_names, senders, nick, msgs,
-                   media_rows if args.media_index else None)
+                   media_rows if args.media_index else None,
+                   wx_nick=wx_nick, remark_map=remark_map)
 
     n_sys = sum(1 for m in msgs if m[4])
     print(f"\n统计: {stats}")
