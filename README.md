@@ -55,14 +55,18 @@ python -m pip install zstandard
 cd scripts
 python wx_export.py --group "群名" --outdir "D:/微信群导出" --sqlite "D:/微信群导出/wechat_stats.db"
 
-# 2. 切片 → AI 通读写 digest.json → 渲染（详见 SKILL.md 第二阶段）
+# 2. 切片 → AI 通读写 digest.json → 渲染纸刊风群刊（详见 SKILL.md 第二阶段）
 python export_digest_src.py --group "群名" --db "D:/微信群导出/wechat_stats.db"
 #   … AI 通读提炼，写 insights/<群>_digest.json …
 python render_group_page.py --group "群名" --db "D:/微信群导出/wechat_stats.db"
 
+# 3. 生成年终群报告（新年暖红金竖屏翻页 H5 + 离线海报 PNG 导出，自动复用统计底座与隐私脱敏）
+python render_annual_report.py --group "群名" --year 2026 --db "D:/微信群导出/wechat_stats.db"
+#   （若已配置 insights/<群>_digest.json，会自动继承其中的 rename/exclude/金句/图集；缺省也可直接生成）
+
 # 辅助
 python wx_export.py --list-groups   # 列出全部群名
-python wx_export.py --purge         # 清缓存（密钥+解密库，敏感）
+python wx_export.py --purge --yes   # 清缓存（密钥+解密库，敏感）
 ```
 
 ## 隐私红线（务必读）
@@ -78,14 +82,20 @@ python wx_export.py --purge         # 清缓存（密钥+解密库，敏感）
 Wechat-Memoir/
 ├── SKILL.md                     # 技能说明书（两阶段全流程、四层不变量、37 条踩坑）
 ├── scripts/
+│   ├── common.py                # 公共工具（目录探测、群名安全化与唯一定位）
 │   ├── wx_export.py             # 采矿一键流水线（推荐入口）
 │   ├── extract_keys_413.py      # 密钥提取 + XOR 混淆破解
-│   ├── export_group_md.py       # 解密库 → 按群导出 Markdown
+│   ├── export_group_md.py       # 解密库 → 按群导出 Markdown + SQLite 底座
 │   ├── wcdb_key_tool_windows.py # 密钥校验/解密（源自 TANGandXue/wcdb-key-tool，MIT）
 │   ├── export_digest_src.py     # 编辑部①：按月切片
 │   ├── make_persona_src.py      # 编辑部辅助：Top10 人物单人语料
 │   ├── render_group_page.py     # 编辑部④：纸刊风渲染（CSS/JS 单真源）
+│   ├── render_annual_report.py  # 年终群报告渲染（新年暖红金翻页 H5 + 离线海报导出）
+│   ├── decode_image.py          # 图片 V2 解密（离线 MMKV 派生）
+│   ├── extract_stocks.py        # 群聊 A 股提及时间线提取器
 │   └── vendor/d3-force.min.js   # d3-force v3（有图谱时按需内联）
+├── tests/
+│   └── test_pipeline.py         # 离线合成数据全链路回归测试
 └── LICENSE
 ```
 
