@@ -51,6 +51,73 @@ def find_wechat_install_dirs() -> list[str]:
     return dirs
 
 
+def html_to_pdf(html_path: str, pdf_path: str | None = None) -> str:
+    """调用本地 Edge/Chrome 无头打印将单文件 HTML 导出为 PDF。"""
+    abs_html = os.path.abspath(html_path)
+    if not pdf_path:
+        pdf_path = os.path.splitext(abs_html)[0] + ".pdf"
+    abs_pdf = os.path.abspath(pdf_path)
+    os.makedirs(os.path.dirname(abs_pdf), exist_ok=True)
+    browser = None
+    for cand in (
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ):
+        if os.path.isfile(cand):
+            browser = cand
+            break
+    if not browser:
+        raise RuntimeError("未找到 Edge 或 Chrome 浏览器，无法自动导出 PDF")
+    from pathlib import Path
+    import tempfile
+    uri = Path(abs_html).as_uri()
+    with tempfile.TemporaryDirectory(prefix="wm_pdf_") as profile_dir:
+        r = subprocess.run(
+            [
+                browser,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--no-pdf-header-footer",
+                f"--user-data-dir={profile_dir}",
+                f"--print-to-pdf={abs_pdf}",
+                uri,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    if r.returncode != 0 or not os.path.isfile(abs_pdf):
+        raise RuntimeError(f"PDF 导出失败 (exit={r.returncode}): {r.stderr or r.stdout}")
+    return abs_pdf
+
+
+def is_photo_like(raw_bytes: bytes) -> bool:
+    """启发式区分真实摄影/日常照片与白底文字截图/长条通知图（需 Pillow，缺省时放行）。"""
+    try:
+        from collections import Counter
+        import io
+        from PIL import Image
+    except ImportError:
+        return True
+    try:
+        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    except Exception:
+        return False
+    w, h = im.size
+    if min(w, h) < 120 or max(w / max(h, 1), h / max(w, 1)) > 2.4:
+        return False
+    sm = im.resize((64, 64))
+    px = list(sm.get_flattened_data() if hasattr(sm, "get_flattened_data") else sm.getdata())
+    n = len(px) or 1
+    white_ratio = sum(1 for r, g, b in px if r >= 235 and g >= 235 and b >= 235) / n
+    if white_ratio > 0.34:
+        return False
+    top1 = Counter((r >> 4, g >> 4, b >> 4) for r, g, b in px).most_common(1)[0][1] / n
+    return not (white_ratio > 0.20 and top1 > 0.35)
+
+
 def detect_wechat_db_dir(log_fn=None) -> tuple[str | None, str | None]:
     """自动探测 db_storage：ini -> 数据根目录 -> xwechat_files/<wxid>/db_storage。"""
     ini_dirs = [os.path.join(d, "xwechat", "config") for d in find_wechat_install_dirs()]

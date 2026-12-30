@@ -59,10 +59,19 @@ python wx_export.py --group "群名" --outdir "D:/微信群导出" --sqlite "D:/
 python export_digest_src.py --group "群名" --db "D:/微信群导出/wechat_stats.db"
 #   … AI 通读提炼，写 insights/<群>_digest.json …
 python render_group_page.py --group "群名" --db "D:/微信群导出/wechat_stats.db"
+python render_group_page.py --group "群名" --db "D:/微信群导出/wechat_stats.db" --pdf --no-gallery  # 轻量版群刊 + PDF
 
-# 3. 生成年终群报告（新年暖红金竖屏翻页 H5 + 离线海报 PNG 导出，自动复用统计底座与隐私脱敏）
+# 3. 生成年终群报告（新年暖红金竖屏翻页 H5 + 跨年对比 + 离线海报 PNG + 可选导出横向 PDF）
 python render_annual_report.py --group "群名" --year 2026 --db "D:/微信群导出/wechat_stats.db"
-#   （若已配置 insights/<群>_digest.json，会自动继承其中的 rename/exclude/金句/图集；缺省也可直接生成）
+python render_annual_report.py --group "群名" --year 2026 --db "D:/微信群导出/wechat_stats.db" --pdf --print-lite
+#   （--print-lite 纯色纸底去渐变栅格化，PDF 体积更小；若已配置 insights/<群>_digest.json 会自动继承 rename/exclude/金句/图集）
+
+# 4. 独立将已生成的 HTML 批量转为 PDF（调用本地 Edge/Chrome 无头打印）
+python html_to_pdf.py "D:/微信群导出/outputs/rendered/*.html"
+python html_to_pdf.py "D:/微信群导出/outputs/rendered/群名_2026年终报告.html" --out "D:/微信群导出/年终报告.pdf"
+
+# 5. 图片批量抽样解密（默认自动过滤白底文字截图与长条通知图，--keep-screenshots 可保留）
+python decode_image.py batch --db "D:/微信群导出/wechat_stats.db" --group "群名" --out-dir "D:/微信群导出/gallery" --limit 16
 
 # 辅助
 python wx_export.py --list-groups   # 列出全部群名
@@ -89,8 +98,9 @@ Wechat-Memoir/
 │   ├── wcdb_key_tool_windows.py # 密钥校验/解密（源自 TANGandXue/wcdb-key-tool，MIT）
 │   ├── export_digest_src.py     # 编辑部①：按月切片
 │   ├── make_persona_src.py      # 编辑部辅助：Top10 人物单人语料
-│   ├── render_group_page.py     # 编辑部④：纸刊风渲染（CSS/JS 单真源）
-│   ├── render_annual_report.py  # 年终群报告渲染（新年暖红金翻页 H5 + 离线海报导出）
+│   ├── render_group_page.py     # 编辑部④：纸刊风渲染（CSS/JS 单真源，支持 --pdf/--no-gallery）
+│   ├── render_annual_report.py  # 年终群报告渲染（新年暖红金翻页 H5 + 离线海报 + --pdf）
+│   ├── html_to_pdf.py           # 独立 HTML → PDF 批量打印工具（Edge/Chrome 无头）
 │   ├── decode_image.py          # 图片 V2 解密（离线 MMKV 派生）
 │   ├── extract_stocks.py        # 群聊 A 股提及时间线提取器
 │   └── vendor/d3-force.min.js   # d3-force v3（有图谱时按需内联）

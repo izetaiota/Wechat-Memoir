@@ -43,7 +43,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import detect_wechat_db_dir, fetch_unique_group
+from common import detect_wechat_db_dir, fetch_unique_group, is_photo_like
 
 V2_MAGIC = b"\x07\x08V2\x08\x07"
 V1_MAGIC = b"\x07\x08V1\x08\x07"
@@ -311,6 +311,8 @@ def cmd_batch(args):
             ext = renderable_image(img) if img else None
             if ext:
                 decrypt_ok += 1
+                if not args.keep_screenshots and not is_photo_like(img):
+                    continue
                 picked += 1
                 out = os.path.join(args.out_dir, f"{ym}_{fn[:-4]}{ext}")
                 with open(out, "wb") as f:
@@ -345,6 +347,7 @@ def main():
     pb.add_argument("--attach-root", default=None,
                     help="msg/attach 根目录（省略时自动探测）")
     pb.add_argument("--wxgf", action="store_true")
+    pb.add_argument("--keep-screenshots", action="store_true", help="保留白底文字截图/长条通知图（默认自动过滤）")
     for p in (pb,):
         p.add_argument("--code", type=int)
         p.add_argument("--wxid")

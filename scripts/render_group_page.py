@@ -13,7 +13,7 @@ import datetime as _dt
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import PREFIX_RE, fetch_unique_group, safe_group_name
+from common import PREFIX_RE, fetch_unique_group, html_to_pdf, safe_group_name
 
 # 统计底座库（wechat_stats.db）：由 Wechat-Memoir 第一阶段（wx_export.py --sqlite）产出。
 # 发布版不写默认值 —— 必须用 --db 显式指定（数据与程序分离，跨机器通用）。
@@ -376,6 +376,13 @@ footer .f-title{font-family:var(--serif);font-size:15px;color:var(--ink);font-we
 @media (max-width:860px){.hero{padding-top:56px}.stats{grid-template-columns:1fr 1fr}.stats .cell{border-bottom:1px solid var(--hair-2)}
 .stats .cell:nth-last-child(-n+2){border-bottom:none}.quotes{grid-template-columns:1fr}.wrap{padding:0 20px}.ch-index .cn{font-size:42px}.toc{margin-left:-20px;margin-right:-20px}.toc-inner{padding:11px 20px}.toc a{padding:8px 6px}.faces{grid-template-columns:1fr 1fr}}
 @media (max-width:560px){.seal{width:64px;height:64px;font-size:24px}.hero-row{display:block;position:relative}.hero .seal{position:absolute;top:-6px;right:0;margin-top:0}.hero h1{padding-right:78px}.kicker{font-size:11px;letter-spacing:.18em}.kicker span{white-space:nowrap}.stats .num{font-size:24px}.entry{padding:20px 18px}.faces{grid-template-columns:1fr}.cap{flex-wrap:wrap;gap:6px 14px}.cap .lbl,.cap .d{width:auto}.table-wrap table{min-width:0}thead th{white-space:normal;letter-spacing:.08em}th,td{padding:9px 10px;font-size:12px;line-height:1.6}}
+@media print{
+  *{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}
+  body{background:var(--paper)!important}
+  .toc{display:none!important}
+  .reveal{opacity:1!important;transform:none!important;transition:none!important}
+  .entry,.face,.quote,.table-card,.epilogue,.graph-card,.chart-card{break-inside:avoid;page-break-inside:avoid}
+}
 """
 
 JS = """
@@ -873,6 +880,8 @@ def main():
                     help="wechat_stats.db 路径（必填；由 Wechat-Memoir 第一阶段（wx_export.py --sqlite）产出）")
     ap.add_argument("--out", default=None, help="输出 HTML, 默认 <db目录>/outputs/rendered/<群名>_群刊.html")
     ap.add_argument("--workdir", default=None, help="insights 目录, 默认 <db目录>/.workbuddy/insights")
+    ap.add_argument("--pdf", action="store_true", help="同时调用本地 Edge/Chrome 无头导出 PDF 文件")
+    ap.add_argument("--no-gallery", action="store_true", help="跳过图集图片内嵌（大幅减小 HTML/PDF 体积）")
     a = ap.parse_args()
     if not a.db:
         sys.exit("[x] 未指定数据库：请用 --db 指向 wechat_stats.db。\n"
@@ -903,6 +912,8 @@ def main():
     except json.JSONDecodeError as e:
         sys.exit(f"[x] 编辑部稿不是合法 JSON: {digest_path}\n    {e}")
     validate_digest(digest)   # 审计 D4：缺必填字段时给带路径的报错，而不是裸 KeyError
+    if a.no_gallery:
+        digest = {**digest, "gallery": None}
     doc = build(st, digest)
     out = a.out or os.path.join(db_dir, "outputs", "rendered", f"{safe}_群刊.html")
     # 审计 D1：新机器/自定义 --out 的目录不存在时会 FileNotFoundError，先建目录
@@ -927,6 +938,9 @@ def main():
         f.write(doc)
     print(f"OK {out} ({os.path.getsize(out)/1024:.0f} KB, 长文 {len(st['longs'])} 篇, "
           f"图节点 {len((digest.get('graph') or {}).get('nodes', []))} 个, 隐私审计通过 ✅")
+    if a.pdf:
+        pdf_out = html_to_pdf(out)
+        print(f"OK PDF {pdf_out} ({os.path.getsize(pdf_out)/1024:.0f} KB)")
 
 if __name__ == "__main__":
     main()

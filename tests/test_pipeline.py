@@ -313,6 +313,45 @@ class TestWechatMemoirPipeline(unittest.TestCase):
         self.assertIn("花名小星", html)
         self.assertIn("btn-save-poster", html)
 
+    def test_09_photo_filter_and_cross_year_print_lite(self):
+        import common
+        import io
+        from PIL import Image
+        # 白底截图应被过滤
+        shot = Image.new("RGB", (600, 800), (255, 255, 255))
+        buf1 = io.BytesIO()
+        shot.save(buf1, format="JPEG")
+        self.assertFalse(common.is_photo_like(buf1.getvalue()))
+        # 渐变丰富照片应放行
+        photo = Image.new("RGB", (400, 300))
+        photo.putdata([((x * 3) % 200, (y * 5) % 200, ((x + y) * 2) % 200)
+                       for y in range(300) for x in range(400)])
+        buf2 = io.BytesIO()
+        photo.save(buf2, format="JPEG")
+        self.assertTrue(common.is_photo_like(buf2.getvalue()))
+
+        # 验证跨年对比板块与 --print-lite
+        self._export_stats_db()
+        con = sqlite3.connect(self.db_path)
+        prev_ts = int(time.time()) - 86400 * 370
+        prev_rows = [
+            (self.room, prev_ts + i * 60, "wxid_alice", 1, 0, "深圳 上班 加油 爬山")
+            for i in range(110)
+        ]
+        con.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?)", prev_rows)
+        con.commit()
+        con.close()
+        out_html = os.path.join(self.tmp, "annual_yoy.html")
+        r = _run_script("render_annual_report.py", [
+            "--group", "测试拾光群", "--db", self.db_path, "--out", out_html, "--print-lite",
+        ])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        with open(out_html, encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('class="print-lite"', html)
+        self.assertIn("CROSS-YEAR", html)
+        self.assertEqual(html.count("CROSS-YEAR"), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

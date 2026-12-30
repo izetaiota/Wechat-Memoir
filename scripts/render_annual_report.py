@@ -22,7 +22,7 @@ import time as _t
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import PREFIX_RE, fetch_unique_group, safe_group_name
+from common import PREFIX_RE, fetch_unique_group, html_to_pdf, is_photo_like, safe_group_name
 from render_group_page import _SURNAMES, esc, privacy_audit
 
 DEFAULT_TOPIC_WORDS = (
@@ -37,6 +37,13 @@ DEFAULT_TOPIC_WORDS = (
 )
 
 _NAME_PAT = re.compile(rf"^[{_SURNAMES}][\u4e00-\u9fa5]{{1,2}}$")
+_EMOJI_ICON = {
+    "破涕为笑": "😂", "捂脸": "🤦", "旺柴": "🐶", "偷笑": "🤭",
+    "呲牙": "😁", "强": "👍", "裂开": "🤯", "憨笑": "😄",
+    "笑哭": "😭", "吃瓜": "🍉", "苦涩": "🥲", "机智": "🧐",
+    "玫瑰": "🌹", "发抖": "🥶", "害羞": "😊", "微笑": "🙂",
+    "加油": "💪", "握手": "🤝", "抱拳": "🙏", "鼓掌": "👏",
+}
 
 
 def _year_bounds(year: int) -> tuple[int, int]:
@@ -118,10 +125,11 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
             r[0] for r in conn.execute("SELECT DISTINCT nickname FROM members WHERE nickname IS NOT NULL")
         }
     all_nicks = sorted(all_nicks_set)
-    prev_valid = conn.execute(
-        "SELECT COUNT(*) FROM messages WHERE room_id=? AND is_system=0 AND ts>=? AND ts<?",
+    prev_rows = conn.execute(
+        "SELECT ts, sender, local_type, content FROM messages "
+        "WHERE room_id=? AND is_system=0 AND ts>=? AND ts<? ORDER BY ts",
         (room_id, pt0, pt1),
-    ).fetchone()[0]
+    ).fetchall()
     total_sys = conn.execute(
         "SELECT COUNT(*) FROM messages WHERE room_id=? AND is_system=1 AND ts>=? AND ts<?",
         (room_id, t0, t1),
@@ -132,6 +140,7 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
         "WHERE room_id=? AND is_system=0 AND ts>=? AND ts<? ORDER BY ts",
         (room_id, t0, t1),
     ).fetchall()
+    prev_valid = len(prev_rows)
     if not rows:
         sys.exit(f"[x] 群「{gname}」在 {year} 年没有有效消息。")
 
@@ -147,6 +156,36 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
     def show_name(u: str) -> str:
         return anon(nick.get(u) or u or "群友")
 
+    # 构建 @ 提及归一化索引：将 "坂田-晴朗"、"龙华-番薯-找对象" 归并到统一的成员展示名
+    at_aliases = []
+    seen_alias_keys = set()
+    for u in nick:
+        sname = show_name(u)
+        candidates = []
+        raw = nick.get(u) or ""
+        if raw:
+            candidates.append(raw)
+        if sname and len(sname) >= 2:
+            candidates.append(sname)
+        for k, v in rename_map.items():
+            if v == sname and len(k) >= 2:
+                candidates.append(k)
+        for cand in candidates:
+            cand = cand.strip()
+            if len(cand) >= 2 and cand not in seen_alias_keys:
+                seen_alias_keys.add(cand)
+                at_aliases.append((cand, sname))
+    at_aliases.sort(key=lambda kv: -len(kv[0]))
+
+    def normalize_at(raw_tgt: str) -> str:
+        cleaned = raw_tgt.strip().strip("-—·")
+        if not cleaned:
+            return raw_tgt
+        for alias, target_name in at_aliases:
+            if alias in cleaned:
+                return target_name
+        return anon(cleaned)
+
     # 候选热词库：内置生活/工作/地域词 + digest 主题图谱关键词
     topic_pool = list(DEFAULT_TOPIC_WORDS)
     for nd in (digest.get("graph") or {}).get("nodes") or []:
@@ -159,6 +198,7 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
     daily = Counter()
     by_sender = Counter()
     night_sender = Counter()
+    morning_sender = Counter()
     long_sender = Counter()
     emoji_sender = Counter()
     emoji_tokens = Counter()
@@ -199,6 +239,8 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
                 by_sender[u] += 1
                 if 0 <= dt.hour < 5:
                     night_sender[u] += 1
+                elif 6 <= dt.hour < 9:
+                    morning_sender[u] += 1
                 if lt == 47:
                     emoji_sender[u] += 1
                 if prev_u and u != prev_u and 0 <= ts - prev_ts <= 90 and not is_excluded(prev_u):
@@ -224,7 +266,7 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
                     tgt = m.group(1)
                     if tgt == "所有人":
                         continue
-                    tgt_clean = anon(tgt)
+                    tgt_clean = normalize_at(tgt)
                     at_received[tgt_clean] += 1
                     at_pairs[(u, tgt_clean)] += 1
 
@@ -263,21 +305,25 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
     ]
 
     awards = []
-    if by_sender:
-        u, c = by_sender.most_common(1)[0]
-        awards.append(("年度话唠冠军", show_name(u), f"{c:,} 条发言", "全年最稳定输出的群魂核心"))
     if night_sender:
         u, c = night_sender.most_common(1)[0]
         awards.append(("凌晨守夜人", show_name(u), f"{c:,} 条深夜消息", "00:00-05:00 依然在线陪聊"))
+    if morning_sender:
+        u, c = morning_sender.most_common(1)[0]
+        awards.append(("早起打卡王", show_name(u), f"{c:,} 条早班消息", "06:00-09:00 准时唤醒群聊"))
     if long_sender:
         u, c = long_sender.most_common(1)[0]
         awards.append(("年度笔杆子", show_name(u), f"{c:,} 篇百字长文", "最爱认真输出长思考的分享家"))
     if emoji_sender:
         u, c = emoji_sender.most_common(1)[0]
         awards.append(("最佳气氛表情帝", show_name(u), f"{c:,} 个表情包", "用表情承包了大半群聊笑点"))
-    if at_received:
+    if len(awards) < 4 and at_received:
         tgt, c = at_received.most_common(1)[0]
         awards.append(("年度焦点人物", tgt, f"被 @ {c:,} 次", "有事没事总被群友点名呼叫"))
+    elif len(awards) == 4 and at_received:
+        # 若早起与守夜均齐备，用 @ 人气王替换重复度更高的表情奖或保持 2x2 对称
+        tgt, c = at_received.most_common(1)[0]
+        awards[3] = ("年度人气焦点", tgt, f"被 @ {c:,} 次", "有事没事总被群友点名呼叫")
 
     social_replies = [
         {"a": show_name(a), "b": show_name(b), "count": cnt}
@@ -306,12 +352,61 @@ def compute_annual_stats(conn, room_id: str, gname: str, year: int, digest: dict
     else:
         persona_badge = "打工人早九晚六电台"
 
+    # 跨年对比指标（year - 1）
+    prev_stats = None
+    if prev_valid >= 100:
+        p_speakers = set()
+        p_night = 0
+        p_long = 0
+        p_chars = 0
+        p_topics = Counter()
+        for pr in prev_rows:
+            pu = pr["sender"] or ""
+            if pu:
+                p_speakers.add(pu)
+            pdt = _dt.datetime.fromtimestamp(pr["ts"])
+            if 0 <= pdt.hour < 5:
+                p_night += 1
+            if pr["local_type"] == 1 and pr["content"]:
+                pb = PREFIX_RE.sub("", pr["content"]).strip()
+                p_chars += len(pb)
+                if len(pb) >= 100 and pu and not is_excluded(pu):
+                    p_long += 1
+                if "http" not in pb and len(pb) <= 400:
+                    for kw in topic_pool:
+                        if kw in pb:
+                            p_topics[kw] += 1
+        cur_long_total = sum(long_sender.values())
+        rising = []
+        for kw, c_cnt in topic_hits.items():
+            if c_cnt < 20:
+                continue
+            p_cnt = p_topics.get(kw, 0)
+            c_rate = c_cnt / max(len(rows), 1)
+            p_rate = p_cnt / max(prev_valid, 1)
+            if c_rate > p_rate * 1.15:
+                lift = (c_rate - p_rate) / max(p_rate, 0.0003)
+                rising.append((lift, kw, p_cnt, c_cnt))
+        rising.sort(reverse=True)
+        prev_stats = {
+            "prev_year": year - 1,
+            "prev_valid": prev_valid,
+            "prev_speakers": len(p_speakers),
+            "prev_night": p_night,
+            "prev_long": p_long,
+            "cur_long": cur_long_total,
+            "prev_chars": p_chars,
+            "prev_top_topics": p_topics.most_common(5),
+            "rising_topics": [(kw, p_cnt, c_cnt) for _, kw, p_cnt, c_cnt in rising[:4]],
+        }
+
     return {
         "group_name": gname,
         "year": year,
         "total_valid": len(rows),
         "total_sys": total_sys,
         "prev_valid": prev_valid,
+        "prev_stats": prev_stats,
         "total_chars": total_chars,
         "active_days": len(daily),
         "speakers": len(speakers_set),
@@ -415,7 +510,7 @@ def _load_gallery_thumbs(gallery_dir: str, limit: int = 8) -> tuple[str, int]:
     files = []
     for pat in ("*.jpg", "*.png", "*.gif"):
         files += glob.glob(os.path.join(gallery_dir, pat))
-    files = sorted(files)[:limit]
+    files = sorted(files)
     if not files:
         return "", 0
 
@@ -425,7 +520,8 @@ def _load_gallery_thumbs(gallery_dir: str, limit: int = 8) -> tuple[str, int]:
     except ImportError:
         has_pil = False
 
-    tiles = []
+    photo_tiles = []
+    fallback_tiles = []
     for f in files:
         with open(f, "rb") as fp:
             raw = fp.read()
@@ -438,6 +534,7 @@ def _load_gallery_thumbs(gallery_dir: str, limit: int = 8) -> tuple[str, int]:
             mime = "gif"
         if not mime:
             continue
+        is_photo = is_photo_like(raw)
         if has_pil and mime in ("jpeg", "png"):
             try:
                 im = Image.open(io.BytesIO(raw)).convert("RGB")
@@ -450,8 +547,15 @@ def _load_gallery_thumbs(gallery_dir: str, limit: int = 8) -> tuple[str, int]:
                 pass
         b64 = base64.b64encode(raw).decode("ascii")
         cap = esc(os.path.basename(f)[:7])
-        tiles.append(f'<figure class="gal-item"><img src="data:image/{mime};base64,{b64}" loading="lazy"><figcaption>{cap}</figcaption></figure>')
-    return "".join(tiles), len(tiles)
+        tile = f'<figure class="gal-item"><img src="data:image/{mime};base64,{b64}" loading="lazy"><figcaption>{cap}</figcaption></figure>'
+        if is_photo:
+            photo_tiles.append(tile)
+            if len(photo_tiles) >= limit:
+                break
+        elif len(fallback_tiles) < limit:
+            fallback_tiles.append(tile)
+    chosen = photo_tiles if photo_tiles else fallback_tiles
+    return "".join(chosen[:limit]), len(chosen[:limit])
 
 
 CSS = """
@@ -506,7 +610,7 @@ h1,h2{font-family:var(--serif);color:var(--ink)}
 .pill{background:#F7ECD5;border:1px solid #E5CFA0;color:#5D3422;padding:5px 12px;border-radius:99px;font-size:12.5px}
 .pill b{color:var(--crimson-bright)}
 .bar-list{display:flex;flex-direction:column;gap:9px}
-.bar-row{display:grid;grid-template-columns:88px 1fr 58px;align-items:center;gap:10px;font-size:13px}
+.bar-row{display:grid;grid-template-columns:116px 1fr 58px;align-items:center;gap:10px;font-size:13px}
 .bar-track{height:10px;background:#EFE4CE;border-radius:99px;overflow:hidden}
 .bar-fill{height:100%;background:linear-gradient(90deg,#C84B31,#D4AF37);border-radius:99px}
 .tag-cloud{display:flex;flex-wrap:wrap;gap:9px;margin-top:8px}
@@ -552,6 +656,25 @@ h1,h2{font-family:var(--serif);color:var(--ink)}
   .dots{display:none}
 }
 @media (prefers-reduced-motion:reduce){.card{opacity:1;transform:none;transition:none}.deck{scroll-behavior:auto}}
+@page{size:A4 landscape;margin:0}
+@media print{
+  *{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}
+  html,body,.deck{height:auto!important;overflow:visible!important;scroll-snap-type:none!important;background:#460A0A!important}
+  .progress,.dots,.nav-hint,.btn-row,.start-btn{display:none!important}
+  .slide{min-height:0!important;height:210mm!important;padding:12mm 14mm!important;break-after:page;page-break-after:always;break-inside:avoid}
+  .slide:last-child{break-after:auto;page-break-after:auto}
+  .card{opacity:1!important;transform:none!important;max-height:none!important;overflow:visible!important;width:100%!important;padding:24px 28px!important}
+  .poster-box{padding:36px 40px!important}
+  body.print-lite,body.print-lite .deck,body.print-lite .slide{background:#FCF6E8!important;background-image:none!important}
+  body.print-lite .card{box-shadow:none!important;border:2px solid #A63D24!important;background:#FFFDF7!important}
+  body.print-lite .poster-box{background:#7D1717!important;background-image:none!important}
+}
+.yoy-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px}
+.yoy-card{background:var(--paper-card);border:1px solid var(--hair);border-radius:12px;padding:12px 15px}
+.yoy-card .yt{font-size:12px;color:var(--muted);margin-bottom:4px}
+.yoy-card .yv{font-size:18px;font-weight:800;color:var(--ink);display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.yoy-delta{font-size:12px;padding:1px 8px;border-radius:99px;background:#F3E3BE;color:#7A2315;font-weight:700}
+@media (max-width:740px){.yoy-grid{grid-template-columns:1fr}}
 """
 
 JS = """
@@ -679,7 +802,7 @@ JS = """
 """
 
 
-def build_annual_html(st: dict) -> str:
+def build_annual_html(st: dict, print_lite: bool = False) -> str:
     yr = st["year"]
     yoy = ""
     if st["prev_valid"] > 0:
@@ -693,7 +816,7 @@ def build_annual_html(st: dict) -> str:
 
     mx_emoji = st["top_emojis"][0][1] if st["top_emojis"] else 1
     emoji_bars = "".join(
-        f'<div class="bar-row"><span>[{esc(em)}]</span>'
+        f'<div class="bar-row"><span>{_EMOJI_ICON.get(em, "💬")} [{esc(em)}]</span>'
         f'<div class="bar-track"><div class="bar-fill" style="width:{cnt * 100 // mx_emoji}%"></div></div>'
         f'<span>{cnt:,}</span></div>'
         for em, cnt in st["top_emojis"]
@@ -768,10 +891,49 @@ def build_annual_html(st: dict) -> str:
         "emojis": [f"[{em}]" for em, _ in st["top_emojis"][:3]],
     }, ensure_ascii=False).replace("<", "\\u003c")
 
+    slide_cross_year = ""
+    ps = st.get("prev_stats")
+    if ps:
+        def _delta_badge(cur_v, prev_v):
+            if prev_v <= 0:
+                return ""
+            pct = (cur_v - prev_v) * 100 / prev_v
+            s = "+" if pct >= 0 else ""
+            return f'<span class="yoy-delta">{s}{pct:.0f}%</span>'
+
+        yoy_cards = "".join([
+            f'<div class="yoy-card"><div class="yt">有效消息 ({ps["prev_year"]} → {yr})</div>'
+            f'<div class="yv">{ps["prev_valid"]:,} → {st["total_valid"]:,} {_delta_badge(st["total_valid"], ps["prev_valid"])}</div></div>',
+            f'<div class="yoy-card"><div class="yt">参与群友 ({ps["prev_year"]} → {yr})</div>'
+            f'<div class="yv">{ps["prev_speakers"]} → {st["speakers"]} 位 {_delta_badge(st["speakers"], ps["prev_speakers"])}</div></div>',
+            f'<div class="yoy-card"><div class="yt">深夜倾诉 0~5 点 ({ps["prev_year"]} → {yr})</div>'
+            f'<div class="yv">{ps["prev_night"]:,} → {st["night_cnt"]:,} {_delta_badge(st["night_cnt"], ps["prev_night"])}</div></div>',
+            f'<div class="yoy-card"><div class="yt">百字长文 ({ps["prev_year"]} → {yr})</div>'
+            f'<div class="yv">{ps["prev_long"]:,} → {ps["cur_long"]:,} {_delta_badge(ps["cur_long"], ps["prev_long"])}</div></div>',
+        ])
+        prev_top_str = " · ".join(f"{esc(w)}({c})" for w, c in ps["prev_top_topics"]) or "—"
+        cur_top_str = " · ".join(f"{esc(w)}({c})" for w, c in st["top_topics"][:5]) or "—"
+        rising_html = "".join(
+            f'<span class="tword hot">{esc(w)}<small>{pc}→{cc}</small></span>'
+            for w, pc, cc in ps["rising_topics"]
+        ) or '<span class="tword">话题结构保持稳定</span>'
+        slide_cross_year = f"""
+  <section class="slide">
+    <div class="card">
+      <div class="kicker"><span>CROSS-YEAR · {ps["prev_year"]} vs {yr} 双年对比</span><span class="yr">{yr}</span></div>
+      <h2>两年之间，群聊发生了什么变化？</h2>
+      <p class="sub-lead">{ps["prev_year"]} 年 Top5 热词：{prev_top_str} → {yr} 年 Top5：{cur_top_str}</p>
+      <div class="yoy-grid">{yoy_cards}</div>
+      <div class="sub-lead" style="margin-bottom:8px;font-weight:700;color:var(--ink)">{yr} 年升温最快黑马热词</div>
+      <div class="tag-cloud">{rising_html}</div>
+    </div>
+  </section>"""
+
+    body_cls = ' class="print-lite"' if print_lite else ""
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(st["group_name"])} · {yr} 年终群报告</title>
-<style>{CSS}</style></head><body>
+<style>{CSS}</style></head><body{body_cls}>
 <div class="progress" id="progress"></div>
 <div class="dots" id="dots"></div>
 <main class="deck" id="deck">
@@ -798,7 +960,7 @@ def build_annual_html(st: dict) -> str:
       </div>
     </div>
   </section>
-
+  {slide_cross_year}
   <section class="slide">
     <div class="card">
       <div class="kicker"><span>CHAPTER 02 · 时间节律</span><span class="yr">{yr}</span></div>
@@ -885,6 +1047,8 @@ def main():
     ap.add_argument("--year", type=int, default=None, help="统计年份（默认取该群最新消息所在年份）")
     ap.add_argument("--workdir", default=None, help="insights 目录（可选读取 digest.json 的 rename/exclude/quotes）")
     ap.add_argument("--out", default=None, help="输出 HTML 路径，默认 <db目录>/outputs/rendered/<群名>_<年份>年终报告.html")
+    ap.add_argument("--pdf", action="store_true", help="同时调用本地 Edge/Chrome 无头导出 PDF 文件")
+    ap.add_argument("--print-lite", action="store_true", help="打印轻量模式（纯色纸底、无渐变栅格化，显著减小 PDF 体积）")
     a = ap.parse_args()
 
     if not os.path.isfile(a.db):
@@ -909,7 +1073,7 @@ def main():
 
     st = compute_annual_stats(conn, room_id, gname, year, digest)
     conn.close()
-    doc = build_annual_html(st)
+    doc = build_annual_html(st, print_lite=a.print_lite)
 
     out = a.out or os.path.join(db_dir, "outputs", "rendered", f"{safe}_{year}年终报告.html")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
@@ -930,6 +1094,9 @@ def main():
     with open(out, "w", encoding="utf-8") as f:
         f.write(doc)
     print(f"OK {out} ({os.path.getsize(out) // 1024} KB, {year}年 {st['total_valid']:,} 条消息, 隐私审计通过 ✅)")
+    if a.pdf:
+        pdf_out = html_to_pdf(out)
+        print(f"OK PDF {pdf_out} ({os.path.getsize(pdf_out) // 1024} KB)")
 
 
 if __name__ == "__main__":
